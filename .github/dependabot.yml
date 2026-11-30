@@ -10,3 +10,28 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+
+  - package-ecosystem: "gomod"
+    directories:
+      - "/"
+      - "/examples"
+      - "/privatedial"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 5
+      semver-major-days: 14
+    groups:
+      # Minor and patch updates land in one PR; majors stay separate.
+      go-modules:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "nix"
+    directories:
+      - "/" #flake.lock
+    schedule:
+      interval: "monthly"
+    groups:
+      nix-flake:
+        patterns: ["*"]
