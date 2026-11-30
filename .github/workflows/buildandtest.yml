@@ -47,10 +47,39 @@ jobs:
       run: go build -C ./examples -v ./...
     - name: Test
       run: go test -v ./...
+  online-tests-gate:
+    # Online tests need NGROK_AUTHTOKEN. Forks, PRs from forks and Dependabot
+    # runs don't have it, so their online test jobs show as skipped. In this
+    # repo a missing token is an error instead, so a lost secret can never
+    # silently skip the tests (and skipped jobs would count as passing if they
+    # were ever made required status checks).
+    name: Check online test credentials
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          HAS_TOKEN: ${{ secrets.NGROK_AUTHTOKEN != '' }}
+          IS_UPSTREAM: ${{ github.repository == 'ngrok/ngrok-go' }}
+          IS_DEPENDABOT: ${{ github.actor == 'dependabot[bot]' && github.ref != 'refs/heads/main' }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$HAS_TOKEN" = true ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_UPSTREAM" = true ] && [ "$IS_DEPENDABOT" != true ] && [ "$IS_FORK_PR" != true ]; then
+            echo "::error::NGROK_AUTHTOKEN secret is missing or empty; online tests are required in this repository."
+            exit 1
+          else
+            echo "::notice::NGROK_AUTHTOKEN is not available to this run (fork or Dependabot); skipping online tests."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
   online-tests:
     name: Online tests
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+    needs: online-tests-gate
+    if: needs.online-tests-gate.outputs.enabled == 'true'
     env:
       NGROK_TEST_ONLINE: 1
       NGROK_TEST_FLAKEY: 1
