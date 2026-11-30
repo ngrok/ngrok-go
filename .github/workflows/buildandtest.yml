@@ -83,7 +83,6 @@ jobs:
     env:
       NGROK_TEST_ONLINE: 1
       NGROK_TEST_FLAKEY: 1
-      NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
     steps:
     - uses: actions/checkout@v4.3.1
     - uses: cachix/install-nix-action@v27
@@ -91,4 +90,6 @@ jobs:
     - name: direnv allow
       run: direnv allow .
     - name: Test
+      env:
+        NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
       run: direnv exec . go test -mod=readonly -v ./...
