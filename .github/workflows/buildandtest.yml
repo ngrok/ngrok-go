@@ -15,18 +15,12 @@ jobs:
     - uses: HatsuneMiku3939/direnv-action@v1.3.5
     - name: direnv allow
       run: direnv allow .
-    - name: go mod tidy
-      run: direnv exec . go mod tidy
-    - name: exit if not tidy
-      run: |
-        git diff --exit-code go.mod
-        git diff --exit-code go.sum
+    - name: Check go.mod and go.sum are tidy
+      run: direnv exec . make tidy-check
     - name: Build
-      run: direnv exec . go build -v ./...
-    - name: Build Examples
-      run: direnv exec . go build -C ./examples -v ./...
+      run: direnv exec . make build
     - name: Test
-      run: direnv exec . go test -race -v ./...
+      run: direnv exec . make test
   patched-go:
     name: Go ${{ matrix.go }}
     runs-on: ubuntu-latest
@@ -42,11 +36,9 @@ jobs:
       with:
         go-version: ${{ matrix.go }}
     - name: Build
-      run: go build -v ./...
-    - name: Build Examples
-      run: go build -C ./examples -v ./...
+      run: make build
     - name: Test
-      run: go test -v ./...
+      run: make test
   online-tests-gate:
     # Online tests need NGROK_AUTHTOKEN. Forks, PRs from forks and Dependabot
     # runs don't have it, so their online test jobs show as skipped. In this
@@ -92,4 +84,4 @@ jobs:
     - name: Test
       env:
         NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-      run: direnv exec . go test -mod=readonly -v ./...
+      run: direnv exec . make test
