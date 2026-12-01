@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -58,12 +59,7 @@ func (r *eventRecorder) waitFor(t *testing.T, typ EventType) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
-		for _, got := range r.types() {
-			if got == typ {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(r.types(), typ)
 	}, 5*time.Second, 10*time.Millisecond, "no %s event", typ)
 }
 

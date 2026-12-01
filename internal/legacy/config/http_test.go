@@ -13,7 +13,7 @@ func TestHTTP(t *testing.T) {
 		{
 			name:         "empty",
 			opts:         HTTPEndpoint(),
-			expectProto:  ptr("https"),
+			expectProto:  new("https"),
 			expectLabels: nil,
 			expectOpts: func(t *testing.T, opts *proto.HTTPEndpoint) {
 				require.NotNil(t, opts)

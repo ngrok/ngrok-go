@@ -19,10 +19,6 @@ func assertSlice[T any](opts []any) []T {
 	return out
 }
 
-func ptr[T any](val T) *T {
-	return &val
-}
-
 type matchBindExtra struct {
 	Token       *string
 	IPPolicyRef *string

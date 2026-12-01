@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"sort"
@@ -242,9 +243,7 @@ func (s *multilegServer) legCounts(counts map[uint32]int) map[uint32]int {
 	defer s.mu.Unlock()
 
 	out := make(map[uint32]int, len(counts))
-	for leg, n := range counts {
-		out[leg] = n
-	}
+	maps.Copy(out, counts)
 	return out
 }
 
