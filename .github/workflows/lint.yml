@@ -2,8 +2,8 @@ name: lint
 on:
   push:
     branches: [ "main", "privatedial" ]
+  # Any base branch, so stacked PRs get CI too.
   pull_request:
-    branches: [ "main", "privatedial" ]
 permissions:
   contents: read
   # Optional: allow read access to pull request. Use with `only-new-issues` option.

@@ -2,8 +2,8 @@ name: Go
 on:
   push:
     branches: [ "main", "privatedial" ]
+  # Any base branch, so stacked PRs get CI too.
   pull_request:
-    branches: [ "main", "privatedial" ]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
