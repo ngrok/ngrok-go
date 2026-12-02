@@ -9,6 +9,12 @@ TESTFLAGS ?= -v
 
 COVERPROFILE ?= cover.out
 
+# gotestsum runs `go test` and also writes a JUnit XML report, which CI uploads
+# to Codecov Test Analytics. It runs through `go run` at a pinned version so the
+# nix jobs and the setup-go jobs need no extra install step.
+GOTESTSUM ?= $(GO) run gotest.tools/gotestsum@v1.13.0
+JUNITFILE ?= junit.xml
+
 # Modules in this repository. The examples module has its own go.mod.
 MODULES := . examples
 
@@ -38,8 +44,17 @@ build: ## Build the library and the examples
 	@for m in $(MODULES); do echo "==> go build $$m"; $(GO) build -C $$m ./... || exit 1; done
 
 .PHONY: test
-test: ## Run tests with the race detector and write a coverage report
-	$(GO) test -race -covermode=atomic -coverprofile=$(COVERPROFILE) $(TESTFLAGS) ./...
+# -coverpkg credits coverage to every package in the module, not just the
+# package under test. Without it, the online tests in internal/integration_tests
+# would add nothing to the coverage of the root ngrok package they exercise.
+# It names the module path rather than ./... because .envrc puts GOPATH, and so
+# the module cache, under .direnv/ in this directory, and ./... would match
+# every dependency in that cache.
+COVERPKG ?= golang.ngrok.com/ngrok/v2/...
+
+test: ## Run tests with the race detector; write coverage and JUnit reports
+	$(GOTESTSUM) --junitfile=$(JUNITFILE) --format=standard-verbose -- \
+		-race -covermode=atomic -coverpkg=$(COVERPKG) -coverprofile=$(COVERPROFILE) $(TESTFLAGS) ./...
 	@$(GO) tool cover -func=$(COVERPROFILE) | tail -n 1
 
 .PHONY: coverage
