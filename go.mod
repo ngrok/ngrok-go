@@ -2,6 +2,11 @@ module golang.ngrok.com/ngrok
 
 go 1.21
 
+// Keep this retraction in every later v1 release. The go command reads
+// retractions from the go.mod of the newest version, so dropping it undoes it.
+
+retract v1.13.0 // Published by mistake: renames WithBindings and reports the wrong version.
+
 require (
 	github.com/inconshreveable/log15/v3 v3.0.0-testing.5
 	github.com/jpillora/backoff v1.0.0

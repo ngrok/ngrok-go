@@ -1,4 +1,8 @@
-## 1.13.0
+## 1.14.0
+
+v1.13.0 is retracted. It was published by mistake in January 2025 from an older commit than v1.12.1. It renames `WithBindings` to `WithBinding` and reports its version as 1.9.1. The Go tool no longer picks v1.13.0 for `@latest` or `go get -u`, and an explicit `go get golang.ngrok.com/ngrok@v1.13.0` prints a retraction warning.
+
+Migrating from v1.13.0: change calls to `config.WithBinding("x")` to `config.WithBindings("x")`. No other code changes are needed.
 
 Enhancements:
 
