@@ -13,6 +13,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.ngrok.com/muxado/v2"
@@ -53,13 +54,26 @@ type SessionHandler interface {
 // Client sessions run over a muxado session.
 type rawSession struct {
 	mux        *muxado.Heartbeat // the muxado session we're multiplexing streams over
-	id         string            // session id for logging purposes
 	handler    SessionHandler    // callbacks to allow the application to handle requests from the server
 	latency    chan time.Duration
 	closed     bool
 	closedLock sync.RWMutex
-	*slog.Logger
 	remoteAddr net.Addr
+
+	// identity is replaced by Auth once the client id is known, while the
+	// heartbeat and accept goroutines may already be reading it.
+	identity atomic.Pointer[sessionIdentity]
+}
+
+// sessionIdentity is the client id and the logger tagged with it. They are
+// replaced together so that readers always see a matching pair.
+type sessionIdentity struct {
+	id     string // session id for logging purposes
+	logger *slog.Logger
+}
+
+func (s *rawSession) log() *slog.Logger {
+	return s.identity.Load().logger
 }
 
 // Creates a new client tunnel session with the given id
@@ -69,7 +83,8 @@ func NewRawSession(logger *slog.Logger, mux muxado.Session, heartbeatConfig *mux
 }
 
 func newRawSession(mux muxado.Session, logger *slog.Logger, heartbeatConfig *muxado.HeartbeatConfig, handler SessionHandler) RawSession {
-	s := &rawSession{Logger: logger, handler: handler, latency: make(chan time.Duration), remoteAddr: mux.RemoteAddr()}
+	s := &rawSession{handler: handler, latency: make(chan time.Duration), remoteAddr: mux.RemoteAddr()}
+	s.identity.Store(&sessionIdentity{logger: logger})
 	typed := muxado.NewTypedStreamSession(mux)
 	heart := muxado.NewHeartbeat(typed, s.onHeartbeat, heartbeatConfig)
 	s.mux = heart
@@ -91,9 +106,11 @@ func (s *rawSession) Auth(id string, extra proto.AuthExtra) (resp proto.AuthResp
 	}
 
 	// set client id / log tag only if it changed
-	if s.id != resp.ClientID {
-		s.id = resp.ClientID
-		s.Logger = s.Logger.With("clientid", s.id)
+	if cur := s.identity.Load(); cur.id != resp.ClientID {
+		s.identity.Store(&sessionIdentity{
+			id:     resp.ClientID,
+			logger: cur.logger.With("clientid", resp.ClientID),
+		})
 	}
 	return
 }
@@ -259,10 +276,10 @@ func (s *rawSession) Accept() (netx.LoggedConn, error) {
 		}
 
 		reqType := proto.ReqType(raw.StreamType())
-		s.Debug("tunnel Accept", "reqType", reqType, "remoteAddr", s.remoteAddr)
+		s.log().Debug("tunnel Accept", "reqType", reqType, "remoteAddr", s.remoteAddr)
 		deserialize := func(v any) (ok bool) {
 			if err := json.NewDecoder(raw).Decode(v); err != nil {
-				s.Error("failed to deserialize", "type", reflect.TypeOf(v), "err", err)
+				s.log().Error("failed to deserialize", "type", reflect.TypeOf(v), "err", err)
 
 				// we're abusing the fact that all error responses have the same type
 				var errResp struct {
@@ -272,11 +289,11 @@ func (s *rawSession) Accept() (netx.LoggedConn, error) {
 
 				buf, err := json.Marshal(&errResp)
 				if err != nil {
-					s.Error("failed to encode response", "err", err)
+					s.log().Error("failed to encode response", "err", err)
 					return
 				}
 				if _, err := raw.Write(buf); err != nil {
-					s.Warn("failed to write error response", "err", err)
+					s.log().Warn("failed to write error response", "err", err)
 					return
 				}
 				return false
@@ -307,7 +324,8 @@ func (s *rawSession) Accept() (netx.LoggedConn, error) {
 				go s.handler.OnStopTunnel(&req, respFunc)
 			}
 		default:
-			return netx.NewLoggedConn(s.Logger, raw, "type", "proxy", "sess", s.id), nil
+			ident := s.identity.Load()
+			return netx.NewLoggedConn(ident.logger, raw, "type", "proxy", "sess", ident.id), nil
 		}
 	}
 }
@@ -316,7 +334,7 @@ func (s *rawSession) respFunc(raw net.Conn) func(v any) error {
 	return func(v any) error {
 		buf, err := json.Marshal(v)
 		if err != nil {
-			s.Error("failed to write response", "err", err)
+			s.log().Error("failed to write response", "err", err)
 			return err
 		}
 		if _, err = raw.Write(buf); err != nil {
@@ -347,7 +365,7 @@ func (s *rawSession) Close() error {
 // type which allows the remote side to know in advance what type of payload to
 // deserialize.
 func (s *rawSession) rpc(reqtype proto.ReqType, req any, resp any) error {
-	l := s.With("reqtype", reqtype)
+	l := s.log().With("reqtype", reqtype)
 
 	stream, err := s.mux.OpenTypedStream(muxado.StreamType(reqtype))
 	l.Debug("open stream", "err", err)
@@ -358,14 +376,14 @@ func (s *rawSession) rpc(reqtype proto.ReqType, req any, resp any) error {
 
 	enc := json.NewEncoder(stream)
 	err = enc.Encode(req)
-	s.Debug("encode request", "sid", stream.Id(), "req", req, "err", err)
+	s.log().Debug("encode request", "sid", stream.Id(), "req", req, "err", err)
 	if err != nil {
 		return err
 	}
 
 	dec := json.NewDecoder(stream)
 	err = dec.Decode(resp)
-	s.Debug("decoded response", "sid", stream.Id(), "resp", resp, "err", err)
+	s.log().Debug("decoded response", "sid", stream.Id(), "resp", resp, "err", err)
 	if err != nil {
 		return err
 	}
@@ -375,7 +393,7 @@ func (s *rawSession) rpc(reqtype proto.ReqType, req any, resp any) error {
 
 func (s *rawSession) onHeartbeat(pingTime time.Duration, timeout bool) {
 	if timeout {
-		s.Error("heartbeat timeout, terminating session")
+		s.log().Error("heartbeat timeout, terminating session")
 		s.Close()
 		return
 	}
@@ -390,7 +408,7 @@ func (s *rawSession) onHeartbeat(pingTime time.Duration, timeout bool) {
 		return
 	}
 
-	s.Debug("heartbeat received", "latency_ms", int(pingTime.Milliseconds()))
+	s.log().Debug("heartbeat received", "latency_ms", int(pingTime.Milliseconds()))
 	select {
 	case s.latency <- pingTime:
 	default:

@@ -2,11 +2,14 @@ name: Go
 on:
   push:
     branches: [ "main", "privatedial" ]
+  # Any base branch, so stacked PRs get CI too.
   pull_request:
-    branches: [ "main", "privatedial" ]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     env:
       NGROK_TEST_FLAKEY: 1
     steps:
@@ -15,18 +18,34 @@ jobs:
     - uses: HatsuneMiku3939/direnv-action@v1.3.5
     - name: direnv allow
       run: direnv allow .
-    - name: go mod tidy
-      run: direnv exec . go mod tidy
-    - name: exit if not tidy
-      run: |
-        git diff --exit-code go.mod
-        git diff --exit-code go.sum
+    - name: Check go.mod and go.sum are tidy
+      run: direnv exec . make tidy-check
     - name: Build
-      run: direnv exec . go build -v ./...
-    - name: Build Examples
-      run: direnv exec . go build -C ./examples -v ./...
+      run: direnv exec . make build
     - name: Test
-      run: direnv exec . go test -race -v ./...
+      run: direnv exec . make test
+    # Uploads run even when tests fail, so failures reach Test Analytics. The
+    # repository check skips them in forks' own runs; pull requests from forks
+    # run here and upload without a token.
+    - name: Upload coverage to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        files: ./cover.out
+        disable_search: true
+        flags: offline
+        name: offline
+    - name: Upload test results to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        report_type: test_results
+        files: ./junit.xml
+        disable_search: true
+        flags: offline
+        name: offline
   patched-go:
     name: Go ${{ matrix.go }}
     runs-on: ubuntu-latest
@@ -42,11 +61,9 @@ jobs:
       with:
         go-version: ${{ matrix.go }}
     - name: Build
-      run: go build -v ./...
-    - name: Build Examples
-      run: go build -C ./examples -v ./...
+      run: make build
     - name: Test
-      run: go test -v ./...
+      run: make test
   online-tests-gate:
     # Online tests need NGROK_AUTHTOKEN. Forks, PRs from forks and Dependabot
     # runs don't have it, so their online test jobs show as skipped. In this
@@ -80,6 +97,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: online-tests-gate
     if: needs.online-tests-gate.outputs.enabled == 'true'
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     env:
       NGROK_TEST_ONLINE: 1
       NGROK_TEST_FLAKEY: 1
@@ -92,4 +112,25 @@ jobs:
     - name: Test
       env:
         NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-      run: direnv exec . go test -mod=readonly -v ./...
+      run: direnv exec . make test
+    # This job runs the offline tests too, so the online flag covers the full
+    # suite and the offline flag is a subset of it.
+    - name: Upload coverage to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        files: ./cover.out
+        disable_search: true
+        flags: online
+        name: online
+    - name: Upload test results to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        report_type: test_results
+        files: ./junit.xml
+        disable_search: true
+        flags: online
+        name: online

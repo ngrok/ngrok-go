@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,18 +213,17 @@ func TestConnectionCallbacks(t *testing.T) {
 	skipUnless(t, "NGROK_TEST_FLAKEY", "Skipping flakey network test")
 
 	ctx := testcontext.ForTB(t)
-	connects := 0
-	disconnectErrs := 0
-	disconnectNils := 0
+	// The handlers run on session goroutines, so count atomically.
+	var connects, disconnectErrs, disconnectNils atomic.Int32
 	sess := setupSession(ctx, t,
 		WithConnectHandler(func(ctx context.Context, sess Session) {
-			connects++
+			connects.Add(1)
 		}),
 		WithDisconnectHandler(func(ctx context.Context, sess Session, err error) {
 			if err == nil {
-				disconnectNils++
+				disconnectNils.Add(1)
 			} else {
-				disconnectErrs++
+				disconnectErrs.Add(1)
 			}
 		}),
 		WithDialer(&sketchyDialer{1 * time.Second}))
@@ -234,9 +234,9 @@ func TestConnectionCallbacks(t *testing.T) {
 
 	time.Sleep(2 * time.Second)
 
-	require.Equal(t, 3, connects, "should've seen some connect events")
-	require.Equal(t, 3, disconnectErrs, "should've seen some errors from disconnecting")
-	require.Equal(t, 1, disconnectNils, "should've seen a final nil from disconnecting")
+	require.EqualValues(t, 3, connects.Load(), "should've seen some connect events")
+	require.EqualValues(t, 3, disconnectErrs.Load(), "should've seen some errors from disconnecting")
+	require.EqualValues(t, 1, disconnectNils.Load(), "should've seen a final nil from disconnecting")
 }
 
 type sketchyDialer struct {
@@ -262,10 +262,11 @@ func TestHeartbeatCallback(t *testing.T) {
 	}
 
 	ctx := testcontext.ForTB(t)
-	heartbeats := 0
+	// The handler runs on a session goroutine, so count atomically.
+	var heartbeats atomic.Int32
 	sess := setupSession(ctx, t,
 		WithHeartbeatHandler(func(ctx context.Context, sess Session, latency time.Duration) {
-			heartbeats++
+			heartbeats.Add(1)
 		}),
 		WithHeartbeatInterval(10*time.Second))
 
@@ -273,7 +274,7 @@ func TestHeartbeatCallback(t *testing.T) {
 
 	_ = sess.Close()
 
-	require.Equal(t, 2, heartbeats, "should've seen some heartbeats")
+	require.EqualValues(t, 2, heartbeats.Load(), "should've seen some heartbeats")
 }
 
 func TestPermanentErrors(t *testing.T) {

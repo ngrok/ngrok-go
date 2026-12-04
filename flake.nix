@@ -11,7 +11,7 @@
     {
       devShells.default = pkgs.mkShell {
         buildInputs = with pkgs; [
-          go
+          go_1_26
           gotools
           golint
           go-tools

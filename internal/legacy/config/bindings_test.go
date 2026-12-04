@@ -16,21 +16,21 @@ func testBindings[T tunnelConfigPrivate, OT any](t *testing.T,
 			name: "absent",
 			opts: optsFunc(),
 			expectExtra: &matchBindExtra{
-				Bindings: ptr([]string{}),
+				Bindings: new([]string{}),
 			},
 		},
 		{
 			name: "with bindings",
 			opts: optsFunc(WithBindings("public")),
 			expectExtra: &matchBindExtra{
-				Bindings: ptr([]string{"public"}),
+				Bindings: new([]string{"public"}),
 			},
 		},
 		{
 			name: "with bindings with spread op",
 			opts: optsFunc(WithBindings([]string{"public"}...)),
 			expectExtra: &matchBindExtra{
-				Bindings: ptr([]string{"public"}),
+				Bindings: new([]string{"public"}),
 			},
 		},
 	}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -84,6 +85,31 @@ testloop:
 		// panic and it doesn't occur after the test completes.
 		wg.Wait()
 	}
+}
+
+// Auth replaces the session logger once the client id is known, while the
+// heartbeat goroutine may be logging through it. Run with -race.
+func TestRawSessionAuthHeartbeatRace(t *testing.T) {
+	raw := newAgentMetricsSession(t, func(stream muxado.TypedStream) {
+		var req proto.Auth
+		if err := json.NewDecoder(stream).Decode(&req); err != nil {
+			return
+		}
+		_ = json.NewEncoder(stream).Encode(proto.AuthResp{ClientID: "client-id"})
+	})
+
+	ctx, cancel := context.WithCancel(testcontext.ForTB(t))
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			raw.(*rawSession).onHeartbeat(time.Millisecond, false)
+		}
+	})
+
+	_, err := raw.Auth("", proto.AuthExtra{})
+	cancel()
+	wg.Wait()
+	require.NoError(t, err)
 }
 
 // newAgentMetricsSession returns a RawSession whose server runs serve on each
