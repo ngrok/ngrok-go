@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit config: https://docs.coderabbit.ai/reference/configuration
+# Settings not set here fall back to the ngrok org's CodeRabbit settings.
+# Project conventions for reviews come from AGENTS.md / CLAUDE.md.
+inheritance: true
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: true
+  path_filters:
+    - "!**/*.pb.go"
+    - "!flake.lock"
+  path_instructions:
+    - path: "**/*.go"
+      instructions: >-
+        This is a public SDK (golang.ngrok.com/ngrok/v2) that follows semver.
+        Flag breaking changes to exported API, goroutine or context leaks,
+        and errors that are dropped or returned without context.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Check for least-privilege `permissions:`, no untrusted input or
+        secrets interpolated into `run:` scripts, and that new or changed
+        actions are pinned through .github/workflows/actions.lock.
