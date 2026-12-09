@@ -165,7 +165,11 @@ type statusCaptureWriter struct {
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
-	if !w.wroteHeader {
+	// Informational responses such as 103 Early Hints come before the final
+	// status, so only record the first final one. 101 Switching Protocols is
+	// final.
+	final := code >= http.StatusOK || code == http.StatusSwitchingProtocols
+	if !w.wroteHeader && final {
 		w.statusCode = code
 		w.wroteHeader = true
 	}
