@@ -1049,6 +1049,22 @@ func (c dialReqCapturingTransport) RoundTrip(req *http.Request) (*http.Response,
 
 func (dialReqCapturingTransport) CloseIdleConnections() {}
 
+func TestDialRejectsMetadataThatCannotEncode(t *testing.T) {
+	tr := dialReqCapturingTransport{got: make(chan *pbpd.DialReq, 1)}
+	h := newFakeConn("conn-1")
+	h.transport = tr
+	h.authToken = "tok"
+	s := newBareDialerForTest(h, 5*time.Second)
+	defer s.Close() //nolint:errcheck
+
+	// Protobuf strings must be valid UTF-8.
+	opt := WithMetadata(map[string]string{"team": string([]byte{0xff})})
+	_, err := s.DialContextWithOptions(context.Background(), "tcp", "x.private:80", opt)
+	if err == nil || !strings.Contains(err.Error(), "encode dial request") {
+		t.Fatalf("err = %v, want the encode error", err)
+	}
+}
+
 func TestDialSendsMetadata(t *testing.T) {
 	cases := []struct {
 		name string

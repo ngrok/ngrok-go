@@ -1439,6 +1439,14 @@ func (h *sessionConn) dial(ctx context.Context, addr dialAddr, opts dialOpts) (n
 		Port:     int64(addr.port),
 		Metadata: opts.metadata,
 	}
+	// Encode before the round trip. An encode error in the body writer would
+	// look like a lost connection, and the dial would retry the same request.
+	var dreqBuf bytes.Buffer
+	if _, err := protodelim.MarshalTo(&dreqBuf, dreq); err != nil {
+		_ = reqWriter.Close()
+		reqCancel()
+		return nil, &net.OpError{Op: "dial", Net: addr.Network(), Addr: addr, Err: fmt.Errorf("encode dial request: %w", err)}
+	}
 
 	if !h.acceptsStreams() {
 		_ = reqWriter.Close()
@@ -1455,8 +1463,7 @@ func (h *sessionConn) dial(ctx context.Context, addr dialAddr, opts dialOpts) (n
 	// until it reads the DialReq — so the body must be written from a
 	// separate goroutine.
 	go func() {
-		_, err := protodelim.MarshalTo(reqWriter, dreq)
-		if err != nil {
+		if _, err := reqWriter.Write(dreqBuf.Bytes()); err != nil {
 			_ = reqWriter.CloseWithError(err)
 		}
 	}()
