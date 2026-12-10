@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,7 +21,6 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/encoding/protodelim"
-	"google.golang.org/protobuf/proto"
 
 	pbpd "golang.ngrok.com/ngrok/privatedial/internal/pb_private_dial"
 )
@@ -1049,35 +1049,27 @@ func (c dialReqCapturingTransport) RoundTrip(req *http.Request) (*http.Response,
 
 func (dialReqCapturingTransport) CloseIdleConnections() {}
 
-func TestDialSendsPodIdentity(t *testing.T) {
+func TestDialSendsMetadata(t *testing.T) {
 	cases := []struct {
 		name string
-		opts []DialOption
-		want *pbpd.PodIdentity
+		md   map[string]string
+		// mutate changes md after the option is built.
+		mutate bool
+		want   map[string]string
 	}{
 		{
-			name: "plain DialContext sends no identity",
-			want: nil,
+			name: "plain DialContext sends no metadata",
 		},
 		{
-			name: "identity is sent as given",
-			opts: []DialOption{WithPodIdentity(PodIdentity{
-				UID:         "0b6c3c9e-1d1a-4f0a-9d55-3c1f2d0c7e11",
-				Name:        "web-7d9f",
-				Namespace:   "shop",
-				Annotations: map[string]string{"team": "payments", "tier": "gold"},
-			})},
-			want: &pbpd.PodIdentity{
-				Uid:         "0b6c3c9e-1d1a-4f0a-9d55-3c1f2d0c7e11",
-				Name:        "web-7d9f",
-				Namespace:   "shop",
-				Annotations: map[string]string{"team": "payments", "tier": "gold"},
-			},
+			name: "metadata is sent as given",
+			md:   map[string]string{"ngrok.k8s.pod.name": "web-7d9f", "team": "payments"},
+			want: map[string]string{"ngrok.k8s.pod.name": "web-7d9f", "team": "payments"},
 		},
 		{
-			name: "empty identity keeps presence on the wire",
-			opts: []DialOption{WithPodIdentity(PodIdentity{})},
-			want: &pbpd.PodIdentity{},
+			name:   "later changes by the caller are not sent",
+			md:     map[string]string{"team": "payments"},
+			mutate: true,
+			want:   map[string]string{"team": "payments"},
 		},
 	}
 	for _, tc := range cases {
@@ -1090,21 +1082,21 @@ func TestDialSendsPodIdentity(t *testing.T) {
 			defer s.Close() //nolint:errcheck
 
 			var err error
-			if tc.opts == nil {
+			if tc.md == nil {
 				_, err = s.DialContext(context.Background(), "tcp", "x.private:80")
 			} else {
-				_, err = s.DialContextWithOptions(context.Background(), "tcp", "x.private:80", tc.opts...)
+				opt := WithMetadata(tc.md)
+				if tc.mutate {
+					tc.md["team"] = "changed"
+				}
+				_, err = s.DialContextWithOptions(context.Background(), "tcp", "x.private:80", opt)
 			}
 			if err == nil {
 				t.Fatal("dial succeeded, want the test transport's rejection")
 			}
 
-			got := (<-tr.got).GetPodIdentity()
-			if (got == nil) != (tc.want == nil) {
-				t.Fatalf("PodIdentity = %v, want %v", got, tc.want)
-			}
-			if !proto.Equal(got, tc.want) {
-				t.Fatalf("PodIdentity = %v, want %v", got, tc.want)
+			if got := (<-tr.got).GetMetadata(); !maps.Equal(got, tc.want) {
+				t.Fatalf("Metadata = %v, want %v", got, tc.want)
 			}
 		})
 	}

@@ -986,7 +986,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 }
 
 // DialContextWithOptions is DialContext with per-dial options, such as
-// WithPodIdentity. With no options it behaves exactly as DialContext.
+// WithMetadata. With no options it behaves exactly as DialContext.
 func (d *Dialer) DialContextWithOptions(ctx context.Context, network, addr string, opts ...DialOption) (net.Conn, error) {
 	var o dialOpts
 	for _, opt := range opts {
@@ -1435,9 +1435,9 @@ func (h *sessionConn) dial(ctx context.Context, addr dialAddr, opts dialOpts) (n
 	req.Header.Set("Content-Type", "application/octet-stream")
 
 	dreq := &pbpd.DialReq{
-		Host:        addr.host,
-		Port:        int64(addr.port),
-		PodIdentity: opts.podIdentity,
+		Host:     addr.host,
+		Port:     int64(addr.port),
+		Metadata: opts.metadata,
 	}
 
 	if !h.acceptsStreams() {
