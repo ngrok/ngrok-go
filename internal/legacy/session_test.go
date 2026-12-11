@@ -107,10 +107,8 @@ func TestAuthExtraConcurrentLegs(t *testing.T) {
 	auth := &sessionAuth{base: newAuthExtra(&cfg, muxado.NewHeartbeatConfig()), cfg: &cfg}
 
 	var wg sync.WaitGroup
-	for leg := uint32(0); leg < 4; leg++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for leg := range uint32(4) {
+		wg.Go(func() {
 			for range 100 {
 				a := auth.forLeg(leg)
 				require.Equal(t, leg, a.LegNumber)
@@ -118,7 +116,7 @@ func TestAuthExtraConcurrentLegs(t *testing.T) {
 				cookie := "cookie"
 				auth.cookie.Store(&cookie)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	require.Zero(t, auth.base.LegNumber)

@@ -11,7 +11,7 @@ func TestTLS(t *testing.T) {
 		{
 			name:         "basic",
 			opts:         TLSEndpoint(),
-			expectProto:  ptr("tls"),
+			expectProto:  new("tls"),
 			expectLabels: nil,
 		},
 	}

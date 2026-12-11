@@ -2,31 +2,50 @@ name: Go
 on:
   push:
     branches: [ "main", "privatedial" ]
+  # Any base branch, so stacked PRs get CI too.
   pull_request:
-    branches: [ "main", "privatedial" ]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     env:
       NGROK_TEST_FLAKEY: 1
     steps:
-    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-    - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
-    - uses: HatsuneMiku3939/direnv-action@fe6ca688de409566c44001c1e65ad6925f0e9cbb # v1
+    - uses: actions/checkout@v7.0.1
+    - uses: cachix/install-nix-action@v32
+    - uses: HatsuneMiku3939/direnv-action@v1.4.11
     - name: direnv allow
       run: direnv allow .
-    - name: go mod tidy
-      run: direnv exec . go mod tidy
-    - name: exit if not tidy
-      run: |
-        git diff --exit-code go.mod
-        git diff --exit-code go.sum
+    - name: Check go.mod and go.sum are tidy
+      run: direnv exec . make tidy-check
     - name: Build
-      run: direnv exec . go build -v ./...
-    - name: Build Examples
-      run: direnv exec . go build -C ./examples -v ./...
+      run: direnv exec . make build
     - name: Test
-      run: direnv exec . go test -race -v ./...
+      run: direnv exec . make test
+    # Uploads run even when tests fail, so failures reach Test Analytics. The
+    # repository check skips them in forks' own runs; pull requests from forks
+    # run here and upload without a token.
+    - name: Upload coverage to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        files: ./cover.out
+        disable_search: true
+        flags: offline
+        name: offline
+    - name: Upload test results to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        report_type: test_results
+        files: ./junit.xml
+        disable_search: true
+        flags: offline
+        name: offline
   patched-go:
     name: Go ${{ matrix.go }}
     runs-on: ubuntu-latest
@@ -37,29 +56,81 @@ jobs:
       GOTOOLCHAIN: local
       NGROK_TEST_FLAKEY: 1
     steps:
-    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+    - uses: actions/checkout@v7.0.1
+    - uses: actions/setup-go@v7.1.0
       with:
         go-version: ${{ matrix.go }}
     - name: Build
-      run: go build -v ./...
-    - name: Build Examples
-      run: go build -C ./examples -v ./...
+      run: make build
     - name: Test
-      run: go test -v ./...
+      run: make test
+  online-tests-gate:
+    # Online tests need NGROK_AUTHTOKEN. Forks, PRs from forks and Dependabot
+    # runs don't have it, so their online test jobs show as skipped. In this
+    # repo a missing token is an error instead, so a lost secret can never
+    # silently skip the tests (and skipped jobs would count as passing if they
+    # were ever made required status checks).
+    name: Check online test credentials
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          HAS_TOKEN: ${{ secrets.NGROK_AUTHTOKEN != '' }}
+          IS_UPSTREAM: ${{ github.repository == 'ngrok/ngrok-go' }}
+          IS_DEPENDABOT: ${{ github.actor == 'dependabot[bot]' && github.ref != 'refs/heads/main' }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$HAS_TOKEN" = true ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_UPSTREAM" = true ] && [ "$IS_DEPENDABOT" != true ] && [ "$IS_FORK_PR" != true ]; then
+            echo "::error::NGROK_AUTHTOKEN secret is missing or empty; online tests are required in this repository."
+            exit 1
+          else
+            echo "::notice::NGROK_AUTHTOKEN is not available to this run (fork or Dependabot); skipping online tests."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
   online-tests:
     name: Online tests
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+    needs: online-tests-gate
+    if: needs.online-tests-gate.outputs.enabled == 'true'
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     env:
       NGROK_TEST_ONLINE: 1
       NGROK_TEST_FLAKEY: 1
-      NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
     steps:
-    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-    - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
-    - uses: HatsuneMiku3939/direnv-action@fe6ca688de409566c44001c1e65ad6925f0e9cbb # v1
+    - uses: actions/checkout@v7.0.1
+    - uses: cachix/install-nix-action@v32
+    - uses: HatsuneMiku3939/direnv-action@v1.4.11
     - name: direnv allow
       run: direnv allow .
     - name: Test
-      run: direnv exec . go test -mod=readonly -v ./...
+      env:
+        NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+      run: direnv exec . make test
+    # This job runs the offline tests too, so the online flag covers the full
+    # suite and the offline flag is a subset of it.
+    - name: Upload coverage to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        files: ./cover.out
+        disable_search: true
+        flags: online
+        name: online
+    - name: Upload test results to Codecov
+      if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        use_oidc: true
+        report_type: test_results
+        files: ./junit.xml
+        disable_search: true
+        flags: online
+        name: online

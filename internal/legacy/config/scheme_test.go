@@ -11,17 +11,17 @@ func TestScheme(t *testing.T) {
 		{
 			name:        "default",
 			opts:        HTTPEndpoint(),
-			expectProto: ptr(string(SchemeHTTPS)),
+			expectProto: new(string(SchemeHTTPS)),
 		},
 		{
 			name:        "set https",
 			opts:        HTTPEndpoint(WithScheme(SchemeHTTPS)),
-			expectProto: ptr(string(SchemeHTTPS)),
+			expectProto: new(string(SchemeHTTPS)),
 		},
 		{
 			name:        "force http",
 			opts:        HTTPEndpoint(WithScheme(SchemeHTTP)),
-			expectProto: ptr(string(SchemeHTTP)),
+			expectProto: new(string(SchemeHTTP)),
 		},
 	}
 

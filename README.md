@@ -2,6 +2,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/golang.ngrok.com/ngrok/v2.svg)](https://pkg.go.dev/golang.ngrok.com/ngrok/v2)
 [![Go](https://github.com/ngrok/ngrok-go/actions/workflows/buildandtest.yml/badge.svg)](https://github.com/ngrok/ngrok-go/actions/workflows/buildandtest.yml)
+[![codecov](https://codecov.io/gh/ngrok/ngrok-go/graph/badge.svg)](https://codecov.io/gh/ngrok/ngrok-go)
 [![MIT licensed](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ngrok/ngrok-go/blob/main/LICENSE.txt)
 
 
@@ -87,6 +88,24 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "Hello from ngrok-go!")
 }
 ```
+
+## Why not build your own tunnel? Is ngrok in my data path?
+
+Yes, ngrok is in the network path. With TLS terminated in your own process, ngrok can't read the traffic. ngrok sees connection metadata (source IP, hostname, byte counts), not contents.
+
+**Does it need a sidecar or an extra binary?** No. The ngrok SDKs ([Go](https://github.com/ngrok/ngrok-go), [Rust](https://github.com/ngrok/ngrok-rust), [Python](https://github.com/ngrok/ngrok-python), [JavaScript](https://github.com/ngrok/ngrok-javascript), [Java](https://github.com/ngrok/ngrok-java)) run in-process. `ngrok.Listen` returns a standard `net.Listener` that your existing server serves on. The only network requirement at the customer site is outbound TCP 443. No inbound ports, nothing else to install.
+
+**Does every deployment get a public URL?** Only if you want one. Endpoints can be [internal](https://ngrok.com/docs/gateway/endpoints/internal-endpoints/) (`https://customer-a.internal`) and reachable only from inside your ngrok account. If you do want a public URL, lock it down with mTLS, IP restrictions, or OAuth in [Traffic Policy](https://ngrok.com/docs/traffic-policy/).
+
+**Can ngrok read my traffic?** Not on TLS endpoints with TLS terminated in your app (`ngrok.WithAgentTLSTermination`): ngrok routes encrypted bytes by SNI and never holds your keys. On HTTPS endpoints where ngrok terminates TLS, the edge decrypts the traffic so it can apply routing and policy.
+
+**Do I need an ngrok account per customer?** No. Use one account, with a separate credential per customer deployment. That way you can revoke one site without touching the others.
+
+**What if ngrok goes down?** ngrok operates many network PoPs and supports some of the largest companies in the world. If ngrok does go down, new connections to your deployments fail until it recovers, and the software running at the customer site keeps running. A self-built relay has the same single path, except you carry the pager.
+
+**What does it cost?** ngrok [pricing](https://ngrok.com/pricing) is usage-based. Compare that with building and operating a multi-region relay yourself: reconnects, auth, per-customer revocation, and an on-call rotation.
+
+**When should you build your own?** When the data path has to stay entirely inside infrastructure you operate, or a regulator rules out a third-party network hop. Even in that scenario, ngrok also offers a private edition that customers run in their own clouds ([enterprise; contact sales](https://ngrok.com/contact)).
 
 ## Traffic Policy
 

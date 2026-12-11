@@ -13,7 +13,7 @@ func TestTCP(t *testing.T) {
 		{
 			name:         "empty",
 			opts:         TCPEndpoint(),
-			expectProto:  ptr("tcp"),
+			expectProto:  new("tcp"),
 			expectLabels: nil,
 			expectOpts: func(t *testing.T, opts *proto.TCPEndpoint) {
 				require.NotNil(t, opts)
@@ -23,7 +23,7 @@ func TestTCP(t *testing.T) {
 		{
 			name:         "remote addr",
 			opts:         TCPEndpoint(WithURL("tcp://0.tcp.ngrok.io:1234")),
-			expectProto:  ptr("tcp"),
+			expectProto:  new("tcp"),
 			expectLabels: nil,
 			expectOpts: func(t *testing.T, opts *proto.TCPEndpoint) {
 				require.NotNil(t, opts)

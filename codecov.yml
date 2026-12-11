@@ -1,0 +1,40 @@
+# Codecov configuration. Docs: https://docs.codecov.com/docs/codecov-yaml
+#
+# CI uploads two flags (see .github/workflows/buildandtest.yml):
+#   offline - `make test` without network access to ngrok
+#   online  - `make test` with NGROK_TEST_ONLINE=1; runs the offline tests too,
+#             so it is the full suite and offline is a subset of it
+
+codecov:
+  # The default, stated because it matters here: when CI fails (including an
+  # online test flake), Codecov withholds its status and PR comment.
+  require_ci_to_pass: true
+
+coverage:
+  status:
+    # Track coverage without gating pull requests on it.
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+flag_management:
+  default_rules:
+    carryforward: false
+  individual_flags:
+    # Fork and Dependabot pull requests skip the online tests; show the last
+    # online result for them instead of a missing flag.
+    - name: online
+      carryforward: true
+
+comment:
+  layout: "diff, flags, files"
+
+ignore:
+  - "internal/pb/**" # generated protobuf code
+  - "internal/integration_tests/**" # test helpers
+  - "internal/testcontext/**"
+  - "internal/testutil/**"
+  - "internal/tlstest/**"
