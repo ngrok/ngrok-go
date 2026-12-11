@@ -284,3 +284,26 @@ func TestBuildHTTPTransportSetsIdleConnTimeout(t *testing.T) {
 	e := newTestForwarder(t, "http://127.0.0.1:1")
 	assert.NotZero(t, e.buildHTTPTransport(e.upstream.Load()).IdleConnTimeout)
 }
+
+func TestStatusCaptureWriterIgnoresInformationalResponses(t *testing.T) {
+	tests := []struct {
+		name  string
+		codes []int
+		want  int
+	}{
+		{"final only", []int{http.StatusNotFound}, http.StatusNotFound},
+		{"early hints then final", []int{http.StatusEarlyHints, http.StatusOK}, http.StatusOK},
+		{"several informational then final", []int{http.StatusContinue, http.StatusEarlyHints, http.StatusCreated}, http.StatusCreated},
+		{"switching protocols", []int{http.StatusSwitchingProtocols}, http.StatusSwitchingProtocols},
+		{"first final status wins", []int{http.StatusOK, http.StatusInternalServerError}, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sw := &statusCaptureWriter{ResponseWriter: httptest.NewRecorder()}
+			for _, code := range tt.codes {
+				sw.WriteHeader(code)
+			}
+			assert.Equal(t, tt.want, sw.statusCode)
+		})
+	}
+}
