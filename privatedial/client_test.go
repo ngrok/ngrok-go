@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -441,7 +442,7 @@ func TestSessionConnDialRefusesAfterClose(t *testing.T) {
 	h := newFakeConn("conn-1")
 	_ = h.close()
 
-	_, err := h.dial(context.Background(), dialAddr{addr: "x.private:80", host: "x.private", port: 80})
+	_, err := h.dial(context.Background(), dialAddr{addr: "x.private:80", host: "x.private", port: 80}, dialOpts{})
 	if err == nil {
 		t.Fatal("dial succeeded after close")
 	}
@@ -1023,6 +1024,95 @@ func TestConnectRequiresServerAddr(t *testing.T) {
 			err := d.Connect(ctx)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Connect = %v, want error mentioning %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// dialReqCapturingTransport records the DialReq of each /dial and rejects the
+// dial with a non-200 status, so the dial ends without a retry.
+type dialReqCapturingTransport struct {
+	got chan *pbpd.DialReq
+}
+
+func (c dialReqCapturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	dreq := &pbpd.DialReq{}
+	if err := protodelim.UnmarshalFrom(bufio.NewReader(req.Body), dreq); err != nil {
+		return nil, err
+	}
+	c.got <- dreq
+	return &http.Response{
+		StatusCode: http.StatusForbidden,
+		Body:       io.NopCloser(strings.NewReader("rejected by test")),
+	}, nil
+}
+
+func (dialReqCapturingTransport) CloseIdleConnections() {}
+
+func TestDialRejectsMetadataThatCannotEncode(t *testing.T) {
+	tr := dialReqCapturingTransport{got: make(chan *pbpd.DialReq, 1)}
+	h := newFakeConn("conn-1")
+	h.transport = tr
+	h.authToken = "tok"
+	s := newBareDialerForTest(h, 5*time.Second)
+	defer s.Close() //nolint:errcheck
+
+	// Protobuf strings must be valid UTF-8.
+	opt := WithMetadata(map[string]string{"team": string([]byte{0xff})})
+	_, err := s.DialContextWithOptions(context.Background(), "tcp", "x.private:80", opt)
+	if err == nil || !strings.Contains(err.Error(), "encode dial request") {
+		t.Fatalf("err = %v, want the encode error", err)
+	}
+}
+
+func TestDialSendsMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		md   map[string]string
+		// mutate changes md after the option is built.
+		mutate bool
+		want   map[string]string
+	}{
+		{
+			name: "plain DialContext sends no metadata",
+		},
+		{
+			name: "metadata is sent as given",
+			md:   map[string]string{"ngrok.k8s.pod.name": "web-7d9f", "team": "payments"},
+			want: map[string]string{"ngrok.k8s.pod.name": "web-7d9f", "team": "payments"},
+		},
+		{
+			name:   "later changes by the caller are not sent",
+			md:     map[string]string{"team": "payments"},
+			mutate: true,
+			want:   map[string]string{"team": "payments"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := dialReqCapturingTransport{got: make(chan *pbpd.DialReq, 1)}
+			h := newFakeConn("conn-1")
+			h.transport = tr
+			h.authToken = "tok"
+			s := newBareDialerForTest(h, 5*time.Second)
+			defer s.Close() //nolint:errcheck
+
+			var err error
+			if tc.md == nil {
+				_, err = s.DialContext(context.Background(), "tcp", "x.private:80")
+			} else {
+				opt := WithMetadata(tc.md)
+				if tc.mutate {
+					tc.md["team"] = "changed"
+				}
+				_, err = s.DialContextWithOptions(context.Background(), "tcp", "x.private:80", opt)
+			}
+			if err == nil {
+				t.Fatal("dial succeeded, want the test transport's rejection")
+			}
+
+			if got := (<-tr.got).GetMetadata(); !maps.Equal(got, tc.want) {
+				t.Fatalf("Metadata = %v, want %v", got, tc.want)
 			}
 		})
 	}
