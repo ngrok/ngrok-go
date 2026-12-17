@@ -4,6 +4,8 @@ on:
     branches: [ "main", "privatedial" ]
   # Any base branch, so stacked PRs get CI too.
   pull_request:
+  merge_group:
+    types: [checks_requested]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -80,7 +82,8 @@ jobs:
         env:
           HAS_TOKEN: ${{ secrets.NGROK_AUTHTOKEN != '' }}
           IS_UPSTREAM: ${{ github.repository == 'ngrok/ngrok-go' }}
-          IS_DEPENDABOT: ${{ github.actor == 'dependabot[bot]' && github.ref != 'refs/heads/main' }}
+          # Merge queue runs have the secret; a missing token there is an error.
+          IS_DEPENDABOT: ${{ github.event_name == 'pull_request' && github.actor == 'dependabot[bot]' && github.ref != 'refs/heads/main' }}
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [ "$HAS_TOKEN" = true ]; then
