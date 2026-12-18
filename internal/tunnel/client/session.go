@@ -77,11 +77,20 @@ type Session interface {
 	Close() error
 }
 
+// The server can send a proxy for a new tunnel ID before the bind RPC
+// returns. Closing done publishes the result to any waiting proxies.
+type pendingBind struct {
+	done   chan struct{}
+	id     string
+	tunnel *tunnel
+}
+
 type session struct {
 	raw RawSession
 	sync.RWMutex
 	*slog.Logger
 	tunnels map[string]*tunnel
+	pending *pendingBind
 	// unbind releases a tunnel wherever it is bound. A tunnel can be bound on
 	// more sessions than the one that created it, and under a different id on
 	// each, so it cannot unbind itself by id.
@@ -221,12 +230,15 @@ func (s *session) receive() {
 		}
 	}()
 
+	err := s.accept(s.raw)
+	s.Info("accept failed", "err", err)
+}
+
+func (s *session) accept(raw RawSession) error {
 	for {
-		// accept the next proxy connection
-		proxy, err := s.raw.Accept()
+		proxy, err := raw.Accept()
 		if err != nil {
-			s.Info("accept failed", "err", err)
-			return
+			return err
 		}
 		go s.handleProxy(proxy)
 	}
@@ -247,8 +259,8 @@ func (s *session) handleProxy(proxy netx.LoggedConn) {
 	}
 
 	// find tunnel
-	tunnel, ok := s.getTunnel(proxyHdr.ID)
-	if !ok {
+	tunnel := s.proxyTunnel(proxyHdr.ID)
+	if tunnel == nil {
 		proxyError("no tunnel found for proxy", "id", proxyHdr.ID)
 		return
 	}
@@ -299,6 +311,21 @@ func (s *session) unlisten(bindID string) error {
 	}
 
 	return nil
+}
+
+func (s *session) proxyTunnel(id string) *tunnel {
+	s.RLock()
+	t, pending := s.tunnels[id], s.pending
+	s.RUnlock()
+
+	// Only a miss can depend on the bind in progress.
+	if t == nil && pending != nil {
+		<-pending.done
+		if pending.id == id {
+			return pending.tunnel
+		}
+	}
+	return t
 }
 
 func (s *session) getTunnel(id string) (t *tunnel, ok bool) {

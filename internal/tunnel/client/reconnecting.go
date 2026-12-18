@@ -134,10 +134,9 @@ func (s *swapRaw) Accept() (netx.LoggedConn, error) {
 }
 
 type reconnectingSession struct {
-	closed       int32
-	dialer       RawSessionDialer
-	stateChanges chan<- error
-	cb           ReconnectCallback
+	closed int32
+	dialer RawSessionDialer
+	cb     ReconnectCallback
 	// sessionsMu guards sessions. Legs are appended by whichever leg goroutine
 	// first learns the leg count, and read by callers binding tunnels.
 	sessionsMu sync.RWMutex
@@ -155,9 +154,11 @@ type reconnectingSession struct {
 	readyMu    sync.Mutex
 	readyCount int
 	// clientIDMu guards clientID, which every leg's Auth reads and writes.
-	clientIDMu        sync.Mutex
-	clientID          string
-	failPermanentOnce sync.Once
+	clientIDMu sync.Mutex
+	clientID   string
+	// One leg can shut down while another still reports a reconnect.
+	stateMu      sync.Mutex
+	stateChanges chan<- error
 	*slog.Logger
 }
 
@@ -169,8 +170,7 @@ type leg struct {
 	number  uint32
 	// bindMu serializes changes to what this leg has bound, so a mirrored
 	// bind cannot be lost by a concurrent rebind of the whole open set. The
-	// proxy path never takes it, so an in-flight bind never blocks a
-	// connection lookup.
+	// proxy path never takes it, so registered tunnels stay routable.
 	bindMu sync.Mutex
 }
 
@@ -242,12 +242,7 @@ func (s *reconnectingSession) ensureLegs(desired int) {
 	s.sessionsMu.Unlock()
 
 	for _, l := range fresh {
-		go func(l *leg) {
-			if err := s.connect(nil, l); err != nil {
-				return
-			}
-			s.receive(l)
-		}(l)
+		go s.runLeg(l)
 	}
 }
 
@@ -477,7 +472,25 @@ func (s *reconnectingSession) CloseTunnel(clientID string, e error) error {
 	return proto.StringError("no listener found for client id " + clientID)
 }
 
-func (s *reconnectingSession) receive(l *leg) {
+func (s *reconnectingSession) reportState(err error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if atomic.LoadInt32(&s.closed) == 0 {
+		s.stateChanges <- err
+	}
+}
+
+func (s *reconnectingSession) finish() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateChanges != nil {
+		s.stateChanges <- errors.New("not reconnecting, session closed by the client side")
+		close(s.stateChanges)
+		s.stateChanges = nil
+	}
+}
+
+func (s *reconnectingSession) runLeg(l *leg) {
 	// when we shut down, close all of the open tunnels
 	defer func() {
 		l.RLock()
@@ -488,55 +501,77 @@ func (s *reconnectingSession) receive(l *leg) {
 	}()
 
 	for {
-		// accept the next proxy connection
-		proxy, err := l.raw.Accept()
-		if err == nil {
-			go l.handleProxy(proxy)
-			continue
-		}
-
-		// we disconnected, reconnect
-		err = s.connect(err, l)
-		if err != nil {
-			l.Info("accept failed", "err", err)
-			// permanent failure
+		disconnected := s.connect(l)
+		if disconnected == nil {
 			return
+		}
+		err := <-disconnected
+		if s.legDown(l) && atomic.LoadInt32(&s.closed) == 0 {
+			l.Error("session closed, starting reconnect loop", "err", err)
+			s.reportState(err)
 		}
 	}
 }
 
-// restartBinds rebinds the whole open set on one leg and then marks it
-// serving. A leg that was down while an endpoint was created catches up here
-// rather than staying behind it until some later full reconnect. The remote
-// calls run without the leg's own lock so the proxy path keeps reading the
-// map it is still serving from. The returned flag reports that this leg is
-// the one that brought the session up.
+// A leg can miss new tunnels while it is down. Replay the whole open set
+// before advertising this leg for new binds.
 func (s *reconnectingSession) restartBinds(l *leg) (established bool, err error) {
 	l.bindMu.Lock()
 	defer l.bindMu.Unlock()
 
 	open := s.openTunnels()
-	raw := l.raw
+	l.Lock()
+	previous := l.tunnels
+	l.tunnels = make(map[string]*tunnel, len(open))
+	l.Unlock()
 
-	// reconnected tunnels, which may have different IDs
-	newTunnels := make(map[string]*tunnel, len(open))
+	// Label tunnels can have a different ID on each leg.
+	ids := make(map[*tunnel]string, len(previous))
+	for id, t := range previous {
+		ids[t] = id
+	}
 	for _, t := range open {
-		oldID := t.ID()
-		if id, ok := l.idFor(t); ok {
-			oldID = id
+		oldID, ok := ids[t]
+		if !ok {
+			oldID = t.ID()
 		}
-		id, err := s.bindOnLeg(raw, t, oldID)
-		if err != nil {
+		if err := s.rebind(l, t, oldID); err != nil {
+			l.Lock()
+			l.tunnels = previous
+			l.Unlock()
 			return false, err
 		}
-		newTunnels[id] = t
+	}
+	return s.legServing(l), nil
+}
+
+// Bound each RPC separately. A large replay can take longer than this
+// while the individual binds still make progress.
+const rebindTimeout = 30 * time.Second
+
+func (s *reconnectingSession) rebind(l *leg, t *tunnel, oldID string) error {
+	pending := &pendingBind{done: make(chan struct{})}
+	l.Lock()
+	l.pending = pending
+	l.Unlock()
+
+	// Close only this connection. A late timer must never close a newer one.
+	raw := l.swapper.get()
+	timer := time.AfterFunc(rebindTimeout, func() { _ = raw.Close() })
+	id, err := s.bindOnLeg(raw, t, oldID)
+	if !timer.Stop() {
+		err = fmt.Errorf("rebind tunnel %s: %w", oldID, context.DeadlineExceeded)
 	}
 
 	l.Lock()
-	l.tunnels = newTunnels
+	if err == nil {
+		l.tunnels[id] = t
+		pending.id, pending.tunnel = id, t
+	}
+	l.pending = nil
+	close(pending.done)
 	l.Unlock()
-
-	return s.legServing(l), nil
+	return err
 }
 
 func (s *reconnectingSession) Auth(extra proto.AuthExtra) (resp proto.AuthResp, err error) {
@@ -563,7 +598,8 @@ func (s *reconnectingSession) Auth(extra proto.AuthExtra) (resp proto.AuthResp, 
 	return
 }
 
-func (s *reconnectingSession) connect(acceptErr error, connLeg *leg) error {
+// connect returns the connection's failure channel, or nil on shutdown.
+func (s *reconnectingSession) connect(connLeg *leg) <-chan error {
 	boff := &backoff.Backoff{
 		Min:    500 * time.Millisecond,
 		Max:    30 * time.Second,
@@ -579,7 +615,7 @@ func (s *reconnectingSession) connect(acceptErr error, connLeg *leg) error {
 		// the leg is down for as long as we are backing off, so it must not be
 		// picked to bind on
 		if s.legDown(connLeg) {
-			s.stateChanges <- err
+			s.reportState(err)
 		}
 
 		// if the retry loop failed after the session was opened, then make sure to close it
@@ -593,31 +629,10 @@ func (s *reconnectingSession) connect(acceptErr error, connLeg *leg) error {
 		time.Sleep(wait)
 	}
 
-	failPermanent := func(err error) error {
-		s.failPermanentOnce.Do(func() {
-			s.stateChanges <- err
-			close(s.stateChanges)
-		})
-		return err
-	}
-
-	if acceptErr != nil {
-		// the connection behind this leg is gone, so stop advertising it as
-		// usable until the dial below succeeds
-		last := s.legDown(connLeg)
-		if last && atomic.LoadInt32(&s.closed) == 0 {
-			connLeg.Error("session closed, starting reconnect loop", "err", acceptErr)
-			s.stateChanges <- acceptErr
-		}
-	}
-
 	for {
-		// don't try to reconnect if the session was closed explicitly
-		// by the client side
 		if atomic.LoadInt32(&s.closed) == 1 {
-			// intentionally ignoring error
-			_ = failPermanent(errors.New("not reconnecting, session closed by the client side"))
-			return errors.New("reconnecting session closed")
+			s.finish()
+			return nil
 		}
 
 		// dial the tunnel server
@@ -641,6 +656,12 @@ func (s *reconnectingSession) connect(acceptErr error, connLeg *leg) error {
 		// unreachable region stalled the legs queued behind it.
 		s.ensureLegs(desiredLegs)
 
+		// Muxado answers server heartbeats in Accept. Replaying all binds
+		// can take longer than the heartbeat deadline. Keep this reader on
+		// its own connection even if a failed bind triggers another dial.
+		disconnected := make(chan error, 1)
+		go func() { disconnected <- connLeg.accept(raw) }()
+
 		// re-establish binds, which also marks this leg serving
 		established, err := s.restartBinds(connLeg)
 		if err != nil {
@@ -653,18 +674,16 @@ func (s *reconnectingSession) connect(acceptErr error, connLeg *leg) error {
 
 		s.Info("client session established", "leg", connLeg.number)
 		if established {
-			s.stateChanges <- nil
+			s.reportState(nil)
 		}
-		return nil
+		return disconnected
 	}
 }
 
 // bindOnLeg binds t on one leg and reports the id that leg bound it under,
 // which is not the id any other leg holds it under.
 func (s *reconnectingSession) bindOnLeg(raw RawSession, t *tunnel, oldID string) (string, error) {
-	// set the returned token for reconnection
 	tCfg := t.RemoteBindConfig()
-	t.bindExtra.Token = tCfg.Token
 
 	id := oldID
 	var respErr string
@@ -679,7 +698,10 @@ func (s *reconnectingSession) bindOnLeg(raw RawSession, t *tunnel, oldID string)
 			id = resp.ID
 		}
 	} else {
-		resp, err := raw.Listen(tCfg.ConfigProto, tCfg.Opts, t.bindExtra, t.ID(), t.ForwardsTo(), t.ForwardsProto())
+		// Other legs can rebind this tunnel at the same time.
+		extra := t.bindExtra
+		extra.Token = tCfg.Token
+		resp, err := raw.Listen(tCfg.ConfigProto, tCfg.Opts, extra, t.ID(), t.ForwardsTo(), t.ForwardsProto())
 		if err != nil {
 			return "", err
 		}
