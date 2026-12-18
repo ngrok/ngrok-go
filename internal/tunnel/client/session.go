@@ -221,12 +221,15 @@ func (s *session) receive() {
 		}
 	}()
 
+	err := s.accept(s.raw)
+	s.Info("accept failed", "err", err)
+}
+
+func (s *session) accept(raw RawSession) error {
 	for {
-		// accept the next proxy connection
-		proxy, err := s.raw.Accept()
+		proxy, err := raw.Accept()
 		if err != nil {
-			s.Info("accept failed", "err", err)
-			return
+			return err
 		}
 		go s.handleProxy(proxy)
 	}
