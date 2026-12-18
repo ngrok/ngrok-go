@@ -1,17 +1,20 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"golang.ngrok.com/muxado/v2"
+	"golang.ngrok.com/ngrok/v2/internal/tunnel/netx"
 	"golang.ngrok.com/ngrok/v2/internal/tunnel/proto"
 )
 
@@ -88,11 +91,7 @@ func TestProxyDuringRebind(t *testing.T) {
 	proxy, err := peer.OpenTypedStream(muxado.StreamType(proto.ProxyReq))
 	require.NoError(t, err)
 	defer proxy.Close()
-	header, err := json.Marshal(proto.ProxyHeader{ID: "new"})
-	require.NoError(t, err)
-	require.NoError(t, binary.Write(proxy, binary.LittleEndian, int64(len(header))))
-	_, err = proxy.Write(header)
-	require.NoError(t, err)
+	writeProxyHeader(t, proxy, "new")
 
 	go func() {
 		conn, err := tunnels[name].Accept()
@@ -110,4 +109,102 @@ func TestProxyDuringRebind(t *testing.T) {
 
 	require.NoError(t, json.NewEncoder(second).Encode(proto.StartTunnelWithLabelResp{ID: "other"}))
 	require.NoError(t, <-changes)
+}
+
+func writeProxyHeader(t *testing.T, proxy net.Conn, id string) {
+	t.Helper()
+	header, err := json.Marshal(proto.ProxyHeader{ID: id})
+	require.NoError(t, err)
+	require.NoError(t, binary.Write(proxy, binary.LittleEndian, int64(len(header))))
+	_, err = proxy.Write(header)
+	require.NoError(t, err)
+}
+
+// Hold a bind until the server replies or the client closes the connection.
+type delayedBind struct {
+	fakeRaw
+	reply chan string
+}
+
+func (r *delayedBind) ListenLabel(map[string]string, string, string, string) (proto.StartTunnelWithLabelResp, error) {
+	id, ok := <-r.reply
+	if !ok {
+		return proto.StartTunnelWithLabelResp{}, net.ErrClosed
+	}
+	return proto.StartTunnelWithLabelResp{ID: id}, nil
+}
+
+func (r *delayedBind) Close() error {
+	close(r.reply)
+	return nil
+}
+
+func pendingReplay(t *testing.T) (*delayedBind, *leg, *tunnel, <-chan error) {
+	t.Helper()
+	raw := &delayedBind{reply: make(chan string)}
+	s := testSession(nil)
+	l := s.sessions[0]
+	l.swapper.set(raw)
+	tun := newTestTunnel("old")
+	tun.labels = map[string]string{"name": "test"}
+	l.tunnels["old"] = tun
+	s.tunnels[tun] = struct{}{}
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.restartBinds(l)
+		result <- err
+	}()
+	synctest.Wait()
+	return raw, l, tun, result
+}
+
+func proxyBeforeReply(t *testing.T, l *leg, id string) net.Conn {
+	t.Helper()
+	client, peer := net.Pipe()
+	t.Cleanup(func() { peer.Close() })
+	go l.handleProxy(netx.NewLoggedConn(slog.Default(), client))
+	writeProxyHeader(t, peer, id)
+	// The handler must look up the ID before the bind RPC returns.
+	synctest.Wait()
+	return peer
+}
+
+func TestProxyBeforeRebindRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, l, tun, result := pendingReplay(t)
+		peer := proxyBeforeReply(t, l, "new")
+		raw.reply <- "new"
+		require.NoError(t, <-result)
+		select {
+		case conn := <-tun.accept:
+			defer conn.Conn.Close()
+			go func() { _, _ = io.WriteString(peer, "ok") }()
+			var reply [2]byte
+			_, err := io.ReadFull(conn.Conn, reply[:])
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(reply[:]))
+		case <-time.After(time.Second):
+			t.Fatal("proxy lost while the new ID was being registered")
+		}
+	})
+}
+
+func TestStalledRebindReleasesLeg(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, l, tun, result := pendingReplay(t)
+		peer := proxyBeforeReply(t, l, "old")
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-time.After(time.Minute):
+			raw.Close()
+			t.Fatal("stalled bind kept the leg locked")
+		}
+		// Restoring the previous IDs must not route a proxy from the failed bind.
+		var buf [1]byte
+		_, err := peer.Read(buf[:])
+		require.ErrorIs(t, err, io.EOF)
+		_, err = l.unbindTunnel(tun)
+		require.NoError(t, err)
+	})
 }

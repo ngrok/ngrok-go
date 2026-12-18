@@ -170,8 +170,7 @@ type leg struct {
 	number  uint32
 	// bindMu serializes changes to what this leg has bound, so a mirrored
 	// bind cannot be lost by a concurrent rebind of the whole open set. The
-	// proxy path never takes it, so an in-flight bind never blocks a
-	// connection lookup.
+	// proxy path never takes it, so registered tunnels stay routable.
 	bindMu sync.Mutex
 }
 
@@ -536,17 +535,43 @@ func (s *reconnectingSession) restartBinds(l *leg) (established bool, err error)
 		if !ok {
 			oldID = t.ID()
 		}
-		id, err := s.bindOnLeg(l.raw, t, oldID)
-		if err != nil {
+		if err := s.rebind(l, t, oldID); err != nil {
 			l.Lock()
 			l.tunnels = previous
 			l.Unlock()
 			return false, err
 		}
-		// The server can send traffic for this ID while later binds run.
-		l.addTunnel(id, t)
 	}
 	return s.legServing(l), nil
+}
+
+// Bound each RPC separately. A large replay can take longer than this
+// while the individual binds still make progress.
+const rebindTimeout = 30 * time.Second
+
+func (s *reconnectingSession) rebind(l *leg, t *tunnel, oldID string) error {
+	pending := &pendingBind{done: make(chan struct{})}
+	l.Lock()
+	l.pending = pending
+	l.Unlock()
+
+	// Close only this connection. A late timer must never close a newer one.
+	raw := l.swapper.get()
+	timer := time.AfterFunc(rebindTimeout, func() { _ = raw.Close() })
+	id, err := s.bindOnLeg(raw, t, oldID)
+	if !timer.Stop() {
+		err = fmt.Errorf("rebind tunnel %s: %w", oldID, context.DeadlineExceeded)
+	}
+
+	l.Lock()
+	if err == nil {
+		l.tunnels[id] = t
+		pending.id, pending.tunnel = id, t
+	}
+	l.pending = nil
+	close(pending.done)
+	l.Unlock()
+	return err
 }
 
 func (s *reconnectingSession) Auth(extra proto.AuthExtra) (resp proto.AuthResp, err error) {
