@@ -199,6 +199,22 @@ func TestDisconnectClosesEndpoints(t *testing.T) {
 	assert.Empty(t, a.Endpoints())
 }
 
+func TestAgentReportsHeartbeats(t *testing.T) {
+	rec := &eventRecorder{}
+	a, _ := connectAgent(t, ngroktest.NewServer(t),
+		// Long enough for the test to end between two heartbeats: muxado has a
+		// data race if a session closes while it writes one.
+		WithHeartbeatInterval(300*time.Millisecond),
+		WithEventHandler(rec.record),
+	)
+
+	rec.waitFor(t, EventTypeAgentHeartbeatReceived)
+
+	beat := eventsOf[*EventAgentHeartbeatReceived](rec)[0]
+	assert.Same(t, a, beat.Agent)
+	assert.Positive(t, beat.Latency)
+}
+
 func TestAgentSendsMetricsWhenTheServiceAcceptsThem(t *testing.T) {
 	srv := ngroktest.NewServer(t)
 	srv.OnAuth = func(_ proto.Auth, resp *proto.AuthResp) {
