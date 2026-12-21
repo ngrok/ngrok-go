@@ -2,12 +2,16 @@ package httpx
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,13 +20,21 @@ import (
 func newTestServer(t *testing.T) *ServeConnServer {
 	t.Helper()
 
+	return startServer(t, slog.New(slog.DiscardHandler), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+}
+
+// startServer runs a ServeConnServer until the test ends.
+func startServer(t *testing.T, logger *slog.Logger, handler http.HandlerFunc) *ServeConnServer {
+	t.Helper()
+
 	server := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, "ok")
-		}),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ErrorLog:          log.New(io.Discard, "", 0),
 	}
-	srv := NewServeConnServer(server, slog.New(slog.DiscardHandler))
+	srv := NewServeConnServer(server, logger)
 	go srv.ListenAndServe()              //nolint:errcheck
 	t.Cleanup(func() { server.Close() }) //nolint:errcheck
 
@@ -150,5 +162,124 @@ func TestServeConnCtxCancelReleasesIdleConn(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("ServeConn did not return after its context was canceled")
+	}
+}
+
+// openConn passes a connection to ServeConn and sends one request on it. It
+// returns the client side and the channel that receives ServeConn's result.
+func openConn(t *testing.T, srv *ServeConnServer, ctx context.Context) (net.Conn, <-chan error) {
+	t.Helper()
+
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close() }) //nolint:errcheck
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.ServeConn(ctx, server, nil) }()
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	return client, served
+}
+
+func waitServed(t *testing.T, served <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-served:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeConn did not return")
+		return nil
+	}
+}
+
+// Canceling the context must not cut off a response that is in progress.
+func TestServeConnCtxCancelWaitsForRequestInFlight(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := startServer(t, slog.New(slog.DiscardHandler), func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "finished")
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client, served := openConn(t, srv, ctx)
+	<-started
+	cancel()
+	select {
+	case err := <-served:
+		t.Fatalf("ServeConn returned while a request was in flight: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "finished" {
+		t.Fatalf("got body %q, error %v", body, err)
+	}
+	if err := waitServed(t, served); err != nil {
+		t.Fatalf("ServeConn: %v", err)
+	}
+}
+
+func TestServeConnRejectsConnAfterClose(t *testing.T) {
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
+	srv := NewServeConnServer(server, slog.New(slog.DiscardHandler))
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("ListenAndServe: %v", err)
+	}
+
+	_, conn := net.Pipe()
+	defer conn.Close() //nolint:errcheck
+	if err := srv.ServeConn(context.Background(), conn, nil); !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("got %v, want http.ErrServerClosed", err)
+	}
+}
+
+// net/http hides handler panics unless ErrorLog is set, so the server logs them
+// itself. ReverseProxy panics with ErrAbortHandler in normal use, which must not
+// look like an error.
+func TestHandlerPanicIsLoggedAndEndsOnlyItsConn(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		panicVal any
+		wantLog  string
+	}{
+		{"bug", "boom", "level=ERROR"},
+		{"abort", http.ErrAbortHandler, "level=DEBUG"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer // slog serializes writes; read only after ServeConn returns
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			srv := startServer(t, logger, func(http.ResponseWriter, *http.Request) { panic(tc.panicVal) })
+
+			client, served := openConn(t, srv, context.Background())
+
+			if n, err := client.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("read %d bytes, error %v, want EOF", n, err)
+			}
+			if err := waitServed(t, served); err != nil {
+				t.Fatalf("ServeConn: %v", err)
+			}
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "panic") {
+					if !strings.Contains(line, tc.wantLog) {
+						t.Fatalf("got log %q, want %s", line, tc.wantLog)
+					}
+					return
+				}
+			}
+			t.Fatalf("the panic is not in the log:\n%s", logs.String())
+		})
 	}
 }
