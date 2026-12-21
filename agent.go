@@ -258,7 +258,8 @@ func (a *agent) Endpoints() []Endpoint {
 	return slices.Clone(a.endpoints)
 }
 
-// createListener creates an endpointListener for internal use
+// createListener creates an endpointListener for internal use. The caller adds
+// the endpoint it returns to its user with addEndpoint.
 func (a *agent) createListener(ctx context.Context, endpointOpts *endpointOpts) (*endpointListener, error) {
 	// Get the session
 	a.mu.RLock()
@@ -312,11 +313,6 @@ func (a *agent) createListener(ctx context.Context, endpointOpts *endpointOpts) 
 		tunnel: tunnel,
 	}
 
-	// Add the endpoint to our list
-	a.mu.Lock()
-	a.endpoints = append(a.endpoints, endpoint)
-	a.mu.Unlock()
-
 	return endpoint, nil
 }
 
@@ -338,6 +334,8 @@ func (a *agent) Listen(ctx context.Context, opts ...EndpointOption) (EndpointLis
 	if err != nil {
 		return nil, err
 	}
+
+	a.addEndpoint(listener)
 
 	return listener, nil
 }
@@ -375,6 +373,13 @@ func (a *agent) patchTunnelState(_ context.Context, tunnelID string, name, descr
 		return fmt.Errorf("agent not connected")
 	}
 	return sess.PatchTunnelState(tunnelID, name, description, metadata, poolingEnabled, trafficPolicy)
+}
+
+// addEndpoint adds an endpoint to the agent's list
+func (a *agent) addEndpoint(endpoint Endpoint) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.endpoints = append(a.endpoints, endpoint)
 }
 
 // removeEndpoint removes an endpoint from the agent's list
@@ -492,10 +497,7 @@ func (a *agent) Forward(ctx context.Context, upstream *Upstream, opts ...Endpoin
 	// Start the forwarding process
 	endpoint.start(ctx)
 
-	// Add the endpoint to our list
-	a.mu.Lock()
-	a.endpoints = append(a.endpoints, endpoint)
-	a.mu.Unlock()
+	a.addEndpoint(endpoint)
 
 	return endpoint, nil
 }

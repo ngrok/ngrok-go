@@ -252,6 +252,19 @@ func TestForwardProxiesRequestsToUpstream(t *testing.T) {
 	f.Wait()
 }
 
+func TestEndpointsListsAForwarderOnceUntilItCloses(t *testing.T) {
+	a, _ := connectAgent(t, ngroktest.NewServer(t))
+	closing, err := a.Forward(t.Context(), WithUpstream("http://localhost:80"))
+	require.NoError(t, err)
+	staying, err := a.Forward(t.Context(), WithUpstream("http://localhost:80"))
+	require.NoError(t, err)
+	assert.Equal(t, []Endpoint{closing, staying}, a.Endpoints())
+
+	require.NoError(t, closing.Close())
+
+	assert.Equal(t, []Endpoint{staying}, a.Endpoints())
+}
+
 func TestForwardSendsProxyProtoVersion(t *testing.T) {
 	proxyProto := func(opts any) proto.ProxyProto {
 		switch opts := opts.(type) {

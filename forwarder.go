@@ -319,6 +319,11 @@ func (e *endpointForwarder) CloseWithContext(ctx context.Context) error {
 	// Close via the listener
 	err := e.listener.CloseWithContext(ctx)
 
+	// The agent lists the forwarder, not its listener
+	if a, ok := e.agent.(*agent); ok {
+		a.removeEndpoint(e)
+	}
+
 	return wrapError(err)
 }
 
