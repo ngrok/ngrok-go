@@ -36,6 +36,10 @@ func (m matchBindExtra) RequireMatches(t *testing.T, actual proto.BindExtra) {
 	if m.Metadata != nil {
 		require.Equal(t, *m.Metadata, actual.Metadata)
 	}
+	if m.Bindings != nil {
+		// Without the option, the bindings are nil rather than empty.
+		require.ElementsMatch(t, *m.Bindings, actual.Bindings)
+	}
 }
 
 type testCase[T tunnelConfigPrivate, O any] struct {
