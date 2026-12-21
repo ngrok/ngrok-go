@@ -289,6 +289,60 @@ func TestAgentWithoutRPCHandlerAdvertisesNoCommands(t *testing.T) {
 	}
 }
 
+// After a network failure the agent must resume the same session and restore
+// its endpoints under the same identity, or their public URLs would change.
+func TestReconnectRestoresEndpoints(t *testing.T) {
+	srv := ngroktest.NewServer(t)
+	rec := &eventRecorder{}
+	a, sess := connectAgent(t, srv, WithEventHandler(rec.record))
+	l, err := a.Listen(t.Context(), WithURL("tcp://1.tcp.ngrok.test:1234"), WithMetadata("meta"))
+	require.NoError(t, err)
+	sess.NextBind()
+
+	sess.Drop()
+
+	resumed := srv.NextSession()
+	assert.Equal(t, ngroktest.ClientID, resumed.Auth.ClientID)
+	assert.Equal(t, ngroktest.Cookie, resumed.Auth.Extra.Cookie)
+	bind := resumed.NextBind()
+	assert.Equal(t, l.ID(), bind.ClientID)
+	assert.Equal(t, "token-1", bind.Extra.Token, "the token proves ownership of the endpoint")
+	assert.Equal(t, "meta", bind.Extra.Metadata)
+	assert.Equal(t, "tcp://1.tcp.ngrok.test:1234", bind.Opts.(*proto.TCPEndpoint).URL)
+
+	assertCarriesTraffic(t, l, resumed)
+	require.Eventually(t, func() bool {
+		return len(eventsOf[*EventAgentConnectSucceeded](rec)) == 2
+	}, 5*time.Second, 5*time.Millisecond)
+	drops := eventsOf[*EventAgentDisconnected](rec)
+	require.Len(t, drops, 1)
+	assert.Error(t, drops[0].Error)
+}
+
+// The service can refuse to restore an endpoint, for example while it still
+// holds the old connection. The agent must try again.
+func TestReconnectRetriesRefusedEndpoint(t *testing.T) {
+	srv := ngroktest.NewServer(t)
+	refusals := make(chan string, 1)
+	srv.OnBind = func(_ proto.Bind, resp *proto.BindResp) {
+		select {
+		case resp.Error = <-refusals:
+		default:
+		}
+	}
+	a, sess := connectAgent(t, srv)
+	l, err := a.Listen(t.Context())
+	require.NoError(t, err)
+	refusals <- "endpoint is still online"
+
+	sess.Drop()
+
+	srv.NextSession().WaitClosed()
+	restored := srv.NextSession()
+	restored.NextBind()
+	assertCarriesTraffic(t, l, restored)
+}
+
 // socksProxy is a SOCKS5 proxy without authentication. It sends the target of
 // each connection on the returned channel.
 func socksProxy(t *testing.T) (string, <-chan string) {
