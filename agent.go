@@ -109,37 +109,11 @@ func (a *agent) Connect(ctx context.Context) error {
 	// Add legacy connect handlers for events
 	legacyOpts := append([]legacy.ConnectOption{}, a.opts.sessionOpts...)
 
-	// Process proxy URL if provided
-	if a.opts.proxyURL != "" {
-		parsedURL, err := url.Parse(a.opts.proxyURL)
-		if err != nil {
-			return fmt.Errorf("invalid proxy URL: %w", err)
-		}
-
-		// Determine the base dialer to use for connecting to the proxy
-		baseDialer := a.opts.dialer
-		if baseDialer == nil {
-			// If no custom dialer is provided, use a standard net.Dialer
-			baseDialer = &net.Dialer{}
-		}
-
-		// Create a proxy dialer using the base dialer
-		proxyDialer, err := proxy.FromURL(parsedURL, baseDialer)
-		if err != nil {
-			return fmt.Errorf("failed to initialize proxy: %w", err)
-		}
-
-		// We know FromURL returns a Dialer-compatible type
-		dialer, ok := proxyDialer.(Dialer)
-		if !ok {
-			return fmt.Errorf("proxy dialer is not compatible with ngrok Dialer interface")
-		}
-
-		// Set the dialer in our options
-		a.opts.dialer = dialer
-		// Pass it to the legacy package
-		legacyOpts = append(legacyOpts, legacy.WithDialer(dialer))
+	dialer, err := a.buildDialer()
+	if err != nil {
+		return err
 	}
+	legacyOpts = append(legacyOpts, legacy.WithDialer(dialer))
 
 	// Create our AgentSession wrapper early so we can capture it in closures
 	agentSession := &agentSession{
@@ -205,6 +179,29 @@ func (a *agent) Connect(ctx context.Context) error {
 	a.agentSession = agentSession
 
 	return nil
+}
+
+// buildDialer returns the dialer for connections to the ngrok service. It
+// applies the proxy configuration without changing the agent's options, because
+// the next call would wrap a saved proxy dialer in the proxy again.
+func (a *agent) buildDialer() (Dialer, error) {
+	baseDialer := cmp.Or(a.opts.dialer, Dialer(&net.Dialer{}))
+	if a.opts.proxyURL == "" {
+		return baseDialer, nil
+	}
+	parsedURL, err := url.Parse(a.opts.proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL: %w", err)
+	}
+	proxyDialer, err := proxy.FromURL(parsedURL, baseDialer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize proxy: %w", err)
+	}
+	dialer, ok := proxyDialer.(Dialer)
+	if !ok {
+		return nil, fmt.Errorf("proxy dialer is not compatible with ngrok Dialer interface")
+	}
+	return dialer, nil
 }
 
 // Disconnect terminates the current Session which disconnects it from the ngrok

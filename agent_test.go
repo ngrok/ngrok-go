@@ -413,6 +413,24 @@ func TestConnectThroughProxy(t *testing.T) {
 	assert.Equal(t, srv.Addr(), <-targets)
 }
 
+// The agent must reach the proxy directly every time, not through the dialer of
+// an earlier connect.
+func TestProxyIsUsedOncePerConnection(t *testing.T) {
+	srv := ngroktest.NewServer(t)
+	proxyURL, targets := socksProxy(t)
+	a, _ := connectAgent(t, srv, WithProxyURL(proxyURL))
+	assert.Equal(t, srv.Addr(), <-targets)
+
+	_, err := a.(Diagnoser).Diagnose(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, srv.Addr(), <-targets, "diagnose after connect")
+
+	require.NoError(t, a.Disconnect())
+	require.NoError(t, a.Connect(t.Context()))
+	assert.Equal(t, srv.Addr(), <-targets, "second connect")
+	assert.Empty(t, targets)
+}
+
 func TestDiagnoseThroughProxy(t *testing.T) {
 	srv := ngroktest.NewServer(t)
 	proxyURL, targets := socksProxy(t)

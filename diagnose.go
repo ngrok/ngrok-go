@@ -9,10 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"time"
-
-	"golang.org/x/net/proxy"
 
 	muxado "golang.ngrok.com/muxado/v2"
 
@@ -103,7 +100,7 @@ func (a *agent) Diagnose(ctx context.Context, addr string) (DiagnoseResult, erro
 		serverName = connectAddr
 	}
 
-	dialer, err := a.buildDiagnosticDialer()
+	dialer, err := a.buildDialer()
 	if err != nil {
 		return DiagnoseResult{}, err
 	}
@@ -111,28 +108,6 @@ func (a *agent) Diagnose(ctx context.Context, addr string) (DiagnoseResult, erro
 	logger := cmp.Or(a.opts.logger, slog.Default())
 
 	return a.probeAddr(ctx, logger, dialer, serverName, addr)
-}
-
-// buildDiagnosticDialer returns the effective dialer for probes, applying
-// proxy configuration without mutating agent state.
-func (a *agent) buildDiagnosticDialer() (Dialer, error) {
-	baseDialer := cmp.Or(a.opts.dialer, Dialer(&net.Dialer{}))
-	if a.opts.proxyURL == "" {
-		return baseDialer, nil
-	}
-	parsedURL, err := url.Parse(a.opts.proxyURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid proxy URL: %w", err)
-	}
-	proxyDialer, err := proxy.FromURL(parsedURL, baseDialer)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize proxy: %w", err)
-	}
-	dialer, ok := proxyDialer.(Dialer)
-	if !ok {
-		return nil, fmt.Errorf("proxy dialer is not compatible with ngrok Dialer interface")
-	}
-	return dialer, nil
 }
 
 // probeAddr runs TCP → TLS → Muxado → SrvInfo for addr and returns a
