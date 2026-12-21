@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -198,6 +199,8 @@ func waitServed(t *testing.T, served <-chan error) error {
 // Canceling the context must not cut off a response that is in progress.
 func TestServeConnCtxCancelWaitsForRequestInFlight(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	finishRequest := sync.OnceFunc(func() { close(release) })
+	defer finishRequest() // so that a failure does not leave the handler blocked
 	srv := startServer(t, slog.New(slog.DiscardHandler), func(w http.ResponseWriter, _ *http.Request) {
 		close(started)
 		<-release
@@ -214,7 +217,7 @@ func TestServeConnCtxCancelWaitsForRequestInFlight(t *testing.T) {
 		t.Fatalf("ServeConn returned while a request was in flight: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	finishRequest()
 
 	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 	if err != nil {
