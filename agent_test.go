@@ -176,12 +176,21 @@ func TestConnectRefusesUntrustedServer(t *testing.T) {
 	assert.False(t, srv.HasSession(), "the agent authenticated with an untrusted server")
 }
 
+// The agent trusts srv only through the customizer, so it can connect only if
+// the customizer's changes are used.
 func TestTLSConfigCustomizerAppliesToConnect(t *testing.T) {
-	var serverName string
-	_, _ = connectAgent(t, ngroktest.NewServer(t), WithTLSConfig(func(c *tls.Config) {
-		serverName = c.ServerName
-	}))
-	assert.Equal(t, "127.0.0.1", serverName)
+	srv := ngroktest.NewServer(t)
+	a, err := NewAgent(
+		WithAgentConnectURL(srv.Addr()),
+		WithTLSConfig(func(c *tls.Config) { c.RootCAs = srv.CertPool() }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Disconnect() })
+
+	// Connect retries until its context ends.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, a.Connect(ctx))
 }
 
 func TestDisconnectClosesEndpoints(t *testing.T) {
