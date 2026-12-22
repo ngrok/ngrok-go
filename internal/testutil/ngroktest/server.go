@@ -38,6 +38,9 @@ const (
 // timeout turns a missing message into a test failure instead of a hang.
 const timeout = 10 * time.Second
 
+// maxUnread is how many messages of one kind a test may leave unread.
+const maxUnread = 16
+
 // Server is a fake ngrok service. By default it accepts every request.
 type Server struct {
 	// OnAuth, OnBind and OnPatch change the reply to a request. Set them before
@@ -50,6 +53,9 @@ type Server struct {
 	listener net.Listener
 	certPool *x509.CertPool
 	sessions chan *Session
+
+	accepting chan struct{}  // closed when acceptLoop returns
+	serving   sync.WaitGroup // sessions and the requests they handle
 
 	mu    sync.Mutex
 	open  []*muxado.Heartbeat
@@ -71,10 +77,11 @@ func NewServer(tb testing.TB) *Server {
 	require.NoError(tb, err)
 
 	s := &Server{
-		tb:       tb,
-		listener: listener,
-		certPool: pool,
-		sessions: make(chan *Session, 16),
+		tb:        tb,
+		listener:  listener,
+		certPool:  pool,
+		sessions:  make(chan *Session, maxUnread),
+		accepting: make(chan struct{}),
 	}
 	tb.Cleanup(s.close)
 	go s.acceptLoop()
@@ -87,27 +94,36 @@ func (s *Server) Addr() string { return s.listener.Addr().String() }
 // CertPool trusts the server's certificate.
 func (s *Server) CertPool() *x509.CertPool { return s.certPool }
 
-// NextSession waits for an agent to authenticate. Each reconnect is a new
-// session.
+// NextSession waits for an agent to send its authentication, even one that
+// OnAuth rejects. Each reconnect is a new session.
 func (s *Server) NextSession() *Session {
 	s.tb.Helper()
 	return receive(s.tb, s.sessions, "an agent session")
 }
 
-// HasSession reports whether an agent authenticated that NextSession has not
-// returned.
+// HasSession reports whether an agent sent its authentication and NextSession
+// has not returned it yet.
 func (s *Server) HasSession() bool { return len(s.sessions) > 0 }
 
+// close waits for every goroutine that can report a failure, because reporting
+// one after the test ends panics.
 func (s *Server) close() {
-	_ = s.listener.Close()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, mux := range s.open {
-		_ = mux.Close()
+	if err := s.listener.Close(); err != nil {
+		s.tb.Errorf("close the fake server's listener: %v", err)
 	}
+	<-s.accepting // no connection can join s.open after this
+
+	s.mu.Lock()
+	open := s.open
+	s.mu.Unlock()
+	for _, mux := range open {
+		_ = mux.Close() // fails only if the session already ended
+	}
+	s.serving.Wait()
 }
 
 func (s *Server) acceptLoop() {
+	defer close(s.accepting)
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -119,15 +135,16 @@ func (s *Server) acceptLoop() {
 		s.open = append(s.open, mux)
 		s.mu.Unlock()
 
-		go (&Session{
+		sess := &Session{
 			server:  s,
 			mux:     mux,
-			binds:   make(chan proto.Bind, 16),
-			unbinds: make(chan string, 16),
-			patches: make(chan proto.PatchTunnelState, 16),
-			metrics: make(chan []byte, 16),
+			binds:   make(chan proto.Bind, maxUnread),
+			unbinds: make(chan string, maxUnread),
+			patches: make(chan proto.PatchTunnelState, maxUnread),
+			metrics: make(chan []byte, maxUnread),
 			closed:  make(chan struct{}),
-		}).serve()
+		}
+		s.serving.Go(sess.serve)
 	}
 }
 
@@ -152,7 +169,7 @@ func (s *Session) serve() {
 		if err != nil {
 			return
 		}
-		go s.handle(stream)
+		s.server.serving.Go(func() { s.handle(stream) })
 	}
 }
 
@@ -164,12 +181,11 @@ func (s *Session) handle(stream muxado.TypedStream) {
 	switch reqType := proto.ReqType(stream.StreamType()); reqType {
 	case proto.AuthReq:
 		reply(stream, s.auth)
-		s.server.sessions <- s
 	case proto.BindReq:
 		reply(stream, s.bind)
 	case proto.UnbindReq:
 		reply(stream, func(req proto.Unbind) proto.UnbindResp {
-			s.unbinds <- req.ClientID
+			record(s.server.tb, s.unbinds, req.ClientID, "unbinds")
 			return proto.UnbindResp{}
 		})
 	case proto.PatchTunnelStateReq:
@@ -207,6 +223,7 @@ func (s *Session) auth(req proto.Auth) proto.AuthResp {
 	if s.server.OnAuth != nil {
 		s.server.OnAuth(req, &resp)
 	}
+	record(s.server.tb, s.server.sessions, s, "sessions")
 	return resp
 }
 
@@ -241,7 +258,7 @@ func (s *Session) bind(req proto.Bind) proto.BindResp {
 	if s.server.OnBind != nil {
 		s.server.OnBind(req, &resp)
 	}
-	s.binds <- req
+	record(s.server.tb, s.binds, req, "binds")
 	return resp
 }
 
@@ -263,7 +280,7 @@ func (s *Session) patch(req proto.PatchTunnelState) proto.PatchTunnelStateResp {
 	if s.server.OnPatch != nil {
 		s.server.OnPatch(req, &resp)
 	}
-	s.patches <- req
+	record(s.server.tb, s.patches, req, "patches")
 	return resp
 }
 
@@ -279,7 +296,7 @@ func (s *Session) acceptMetrics(stream io.ReadWriter) {
 	if _, err := io.ReadFull(r, batch); err != nil {
 		return
 	}
-	s.metrics <- batch
+	record(s.server.tb, s.metrics, batch, "metrics batches")
 	_, _ = stream.Write(append(binary.AppendUvarint(nil, size), batch...))
 }
 
@@ -361,6 +378,16 @@ func (s *Session) open(reqType proto.ReqType) net.Conn {
 	tb.Cleanup(func() { _ = stream.Close() })
 	require.NoError(tb, stream.SetDeadline(time.Now().Add(timeout)))
 	return stream
+}
+
+// record keeps a message for the test to receive. It never blocks, so that a
+// test that leaves messages unread still gets its replies.
+func record[T any](tb testing.TB, ch chan<- T, v T, what string) {
+	select {
+	case ch <- v:
+	default:
+		tb.Errorf("the test left more than %d %s unread", maxUnread, what)
+	}
 }
 
 func receive[T any](tb testing.TB, ch <-chan T, what string) T {
