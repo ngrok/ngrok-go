@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -184,5 +185,19 @@ func TestLogValueLeavesEmptySecretsEmpty(t *testing.T) {
 			slog.New(slog.NewJSONHandler(&buf, nil)).Info("encode request", "req", msg)
 			require.NotContains(t, buf.String(), "HIDDEN")
 		})
+	}
+}
+
+func TestDeprecationWarningText(t *testing.T) {
+	deadline := time.Date(2030, time.January, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		warning AgentVersionDeprecated
+		want    string
+	}{
+		{AgentVersionDeprecated{}, "Your agent is deprecated. Please update at your earliest convenience."},
+		{AgentVersionDeprecated{NextMin: "3.2.1"}, "Your agent is deprecated. Please update to 3.2.1 or later at your earliest convenience."},
+		{AgentVersionDeprecated{NextDate: deadline}, "Your agent is deprecated. Please update by 2030-01-02."},
+	} {
+		require.EqualError(t, &tc.warning, tc.want)
 	}
 }

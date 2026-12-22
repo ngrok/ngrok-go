@@ -20,6 +20,7 @@ import (
 	"golang.ngrok.com/muxado/v2"
 	"golang.ngrok.com/muxado/v2/frame"
 	"golang.ngrok.com/ngrok/v2/internal/testcontext"
+	"golang.ngrok.com/ngrok/v2/internal/tunnel/netx"
 	"golang.ngrok.com/ngrok/v2/internal/tunnel/proto"
 )
 
@@ -364,4 +365,41 @@ func TestSendAgentMetrics(t *testing.T) {
 		_, err := raw.SendAgentMetrics(ctx, []byte{})
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	})
+}
+
+// A request that the agent cannot parse gets an error reply, and must not end
+// the session.
+func TestAcceptRejectsMalformedRequest(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	raw := NewRawSession(slog.Default(), muxado.Client(clientConn, nil), nil, nil)
+	t.Cleanup(func() { raw.Close() })
+	srv := muxado.NewTypedStreamSession(muxado.Server(serverConn, nil))
+	t.Cleanup(func() { srv.Close() })
+
+	accepted := make(chan netx.LoggedConn, 1)
+	go func() {
+		if conn, err := raw.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+
+	for _, reqType := range []proto.ReqType{proto.StopReq, proto.RestartReq, proto.UpdateReq, proto.StopTunnelReq} {
+		stream, err := srv.OpenTypedStream(muxado.StreamType(reqType))
+		require.NoError(t, err)
+		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+		_, err = io.WriteString(stream, "not json")
+		require.NoError(t, err)
+
+		var resp struct{ Error string }
+		require.NoError(t, json.NewDecoder(stream).Decode(&resp))
+		require.Contains(t, resp.Error, "Failed to deserialize request payload")
+	}
+
+	_, err := srv.OpenTypedStream(muxado.StreamType(proto.ProxyReq))
+	require.NoError(t, err)
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session no longer accepts connections")
+	}
 }

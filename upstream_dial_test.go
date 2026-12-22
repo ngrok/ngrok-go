@@ -32,13 +32,16 @@ func newRecordedForwarder(t *testing.T, upstream string) (*endpointForwarder, *e
 
 	rec := &eventRecorder{}
 	e := newTestForwarder(t, upstream)
-	e.agent = &agent{eventHandlers: []EventHandler{func(evt Event) {
-		rec.mu.Lock()
-		defer rec.mu.Unlock()
-		rec.events = append(rec.events, evt)
-	}}}
+	e.agent = &agent{eventHandlers: []EventHandler{rec.record}}
 
 	return e, rec
+}
+
+// record is an EventHandler.
+func (r *eventRecorder) record(evt Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, evt)
 }
 
 func (r *eventRecorder) snapshot() []Event {
