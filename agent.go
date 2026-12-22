@@ -109,37 +109,11 @@ func (a *agent) Connect(ctx context.Context) error {
 	// Add legacy connect handlers for events
 	legacyOpts := append([]legacy.ConnectOption{}, a.opts.sessionOpts...)
 
-	// Process proxy URL if provided
-	if a.opts.proxyURL != "" {
-		parsedURL, err := url.Parse(a.opts.proxyURL)
-		if err != nil {
-			return fmt.Errorf("invalid proxy URL: %w", err)
-		}
-
-		// Determine the base dialer to use for connecting to the proxy
-		baseDialer := a.opts.dialer
-		if baseDialer == nil {
-			// If no custom dialer is provided, use a standard net.Dialer
-			baseDialer = &net.Dialer{}
-		}
-
-		// Create a proxy dialer using the base dialer
-		proxyDialer, err := proxy.FromURL(parsedURL, baseDialer)
-		if err != nil {
-			return fmt.Errorf("failed to initialize proxy: %w", err)
-		}
-
-		// We know FromURL returns a Dialer-compatible type
-		dialer, ok := proxyDialer.(Dialer)
-		if !ok {
-			return fmt.Errorf("proxy dialer is not compatible with ngrok Dialer interface")
-		}
-
-		// Set the dialer in our options
-		a.opts.dialer = dialer
-		// Pass it to the legacy package
-		legacyOpts = append(legacyOpts, legacy.WithDialer(dialer))
+	dialer, err := a.buildDialer()
+	if err != nil {
+		return err
 	}
+	legacyOpts = append(legacyOpts, legacy.WithDialer(dialer))
 
 	// Create our AgentSession wrapper early so we can capture it in closures
 	agentSession := &agentSession{
@@ -207,6 +181,29 @@ func (a *agent) Connect(ctx context.Context) error {
 	return nil
 }
 
+// buildDialer returns the dialer for connections to the ngrok service. It
+// applies the proxy configuration without changing the agent's options, because
+// the next call would wrap a saved proxy dialer in the proxy again.
+func (a *agent) buildDialer() (Dialer, error) {
+	baseDialer := cmp.Or(a.opts.dialer, Dialer(&net.Dialer{}))
+	if a.opts.proxyURL == "" {
+		return baseDialer, nil
+	}
+	parsedURL, err := url.Parse(a.opts.proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL: %w", err)
+	}
+	proxyDialer, err := proxy.FromURL(parsedURL, baseDialer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize proxy: %w", err)
+	}
+	dialer, ok := proxyDialer.(Dialer)
+	if !ok {
+		return nil, fmt.Errorf("proxy dialer is not compatible with ngrok Dialer interface")
+	}
+	return dialer, nil
+}
+
 // Disconnect terminates the current Session which disconnects it from the ngrok
 // cloud service.
 func (a *agent) Disconnect() error {
@@ -258,7 +255,9 @@ func (a *agent) Endpoints() []Endpoint {
 	return slices.Clone(a.endpoints)
 }
 
-// createListener creates an endpointListener for internal use
+// createListener creates an endpointListener for internal use. It does not list
+// the endpoint: the caller must pass the endpoint that the user receives to
+// addEndpoint.
 func (a *agent) createListener(ctx context.Context, endpointOpts *endpointOpts) (*endpointListener, error) {
 	// Get the session
 	a.mu.RLock()
@@ -312,11 +311,6 @@ func (a *agent) createListener(ctx context.Context, endpointOpts *endpointOpts) 
 		tunnel: tunnel,
 	}
 
-	// Add the endpoint to our list
-	a.mu.Lock()
-	a.endpoints = append(a.endpoints, endpoint)
-	a.mu.Unlock()
-
 	return endpoint, nil
 }
 
@@ -338,6 +332,8 @@ func (a *agent) Listen(ctx context.Context, opts ...EndpointOption) (EndpointLis
 	if err != nil {
 		return nil, err
 	}
+
+	a.addEndpoint(listener)
 
 	return listener, nil
 }
@@ -375,6 +371,13 @@ func (a *agent) patchTunnelState(_ context.Context, tunnelID string, name, descr
 		return fmt.Errorf("agent not connected")
 	}
 	return sess.PatchTunnelState(tunnelID, name, description, metadata, poolingEnabled, trafficPolicy)
+}
+
+// addEndpoint adds an endpoint to the agent's list
+func (a *agent) addEndpoint(endpoint Endpoint) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.endpoints = append(a.endpoints, endpoint)
 }
 
 // removeEndpoint removes an endpoint from the agent's list
@@ -489,13 +492,12 @@ func (a *agent) Forward(ctx context.Context, upstream *Upstream, opts ...Endpoin
 	}
 	endpoint.upstream.Store(target)
 
+	// List the endpoint before it takes connections, so that event handlers
+	// find it in Endpoints
+	a.addEndpoint(endpoint)
+
 	// Start the forwarding process
 	endpoint.start(ctx)
-
-	// Add the endpoint to our list
-	a.mu.Lock()
-	a.endpoints = append(a.endpoints, endpoint)
-	a.mu.Unlock()
 
 	return endpoint, nil
 }

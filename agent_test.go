@@ -176,12 +176,23 @@ func TestConnectRefusesUntrustedServer(t *testing.T) {
 	assert.False(t, srv.HasSession(), "the agent authenticated with an untrusted server")
 }
 
+// The agent trusts srv only through the customizer, so it can connect only if
+// the customizer's changes are used.
 func TestTLSConfigCustomizerAppliesToConnect(t *testing.T) {
-	var serverName string
-	_, _ = connectAgent(t, ngroktest.NewServer(t), WithTLSConfig(func(c *tls.Config) {
-		serverName = c.ServerName
-	}))
-	assert.Equal(t, "127.0.0.1", serverName)
+	srv := ngroktest.NewServer(t)
+	a, err := NewAgent(
+		WithAgentConnectURL(srv.Addr()),
+		WithTLSConfig(func(c *tls.Config) { c.RootCAs = srv.CertPool() }),
+	)
+	require.NoError(t, err)
+	// Disconnect can fail here: t.Context ends before the cleanups run, and
+	// that closes the agent's session.
+	t.Cleanup(func() { _ = a.Disconnect() })
+
+	// Connect retries until its context ends.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, a.Connect(ctx))
 }
 
 func TestDisconnectClosesEndpoints(t *testing.T) {
@@ -404,13 +415,44 @@ func socksProxy(t *testing.T) (string, <-chan string) {
 	return "socks5://" + ln.Addr().String(), targets
 }
 
+// nextTarget waits for the next connection through a socksProxy.
+func nextTarget(t *testing.T, targets <-chan string) string {
+	t.Helper()
+
+	select {
+	case target := <-targets:
+		return target
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "nothing connected through the proxy")
+		return ""
+	}
+}
+
 func TestConnectThroughProxy(t *testing.T) {
 	srv := ngroktest.NewServer(t)
 	proxyURL, targets := socksProxy(t)
 
 	connectAgent(t, srv, WithProxyURL(proxyURL))
 
-	assert.Equal(t, srv.Addr(), <-targets)
+	assert.Equal(t, srv.Addr(), nextTarget(t, targets))
+}
+
+// The agent must reach the proxy directly every time, not through the dialer of
+// an earlier connect.
+func TestProxyIsUsedOncePerConnection(t *testing.T) {
+	srv := ngroktest.NewServer(t)
+	proxyURL, targets := socksProxy(t)
+	a, _ := connectAgent(t, srv, WithProxyURL(proxyURL))
+	assert.Equal(t, srv.Addr(), nextTarget(t, targets))
+
+	_, err := a.(Diagnoser).Diagnose(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, srv.Addr(), nextTarget(t, targets), "diagnose after connect")
+
+	require.NoError(t, a.Disconnect())
+	require.NoError(t, a.Connect(t.Context()))
+	assert.Equal(t, srv.Addr(), nextTarget(t, targets), "second connect")
+	assert.Empty(t, targets)
 }
 
 func TestDiagnoseThroughProxy(t *testing.T) {
@@ -423,7 +465,7 @@ func TestDiagnoseThroughProxy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ngroktest.Region, result.Region)
 	assert.Equal(t, srv.Addr(), result.Addr, "an empty address means the connect URL")
-	assert.Equal(t, srv.Addr(), <-targets)
+	assert.Equal(t, srv.Addr(), nextTarget(t, targets))
 }
 
 func TestInvalidProxyURL(t *testing.T) {
