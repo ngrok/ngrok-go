@@ -27,6 +27,8 @@ func acceptFrom(t *testing.T, l EndpointListener, sess *ngroktest.Session) (clie
 	client = sess.DialEndpoint(l.ID(), testClientAddr)
 	accepted, err := l.Accept()
 	require.NoError(t, err)
+	// Close can fail here: t.Context ends before the cleanups run, and that
+	// closes the agent's session.
 	t.Cleanup(func() { _ = accepted.Close() })
 	return client, accepted
 }
@@ -182,14 +184,18 @@ func TestListenerTerminatesTLS(t *testing.T) {
 	assert.Same(t, config, l.AgentTLSTermination())
 
 	client, accepted := acceptFrom(t, l, sess)
+	written := make(chan error, 1)
 	go func() {
-		_, _ = io.WriteString(tls.Client(client, &tls.Config{InsecureSkipVerify: true}), "hello")
+		_, err := io.WriteString(tls.Client(client, &tls.Config{InsecureSkipVerify: true}), "hello")
+		written <- err
 	}()
 
 	buf := make([]byte, 5)
 	_, err = io.ReadFull(accepted, buf)
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(buf))
+	require.NoError(t, <-written)
+	require.NoError(t, accepted.Close())
 }
 
 func TestCloseListenerUnbindsOnlyThatEndpoint(t *testing.T) {
