@@ -255,8 +255,9 @@ func (a *agent) Endpoints() []Endpoint {
 	return slices.Clone(a.endpoints)
 }
 
-// createListener creates an endpointListener for internal use. The caller adds
-// the endpoint it returns to its user with addEndpoint.
+// createListener creates an endpointListener for internal use. It does not list
+// the endpoint: the caller must pass the endpoint that the user receives to
+// addEndpoint.
 func (a *agent) createListener(ctx context.Context, endpointOpts *endpointOpts) (*endpointListener, error) {
 	// Get the session
 	a.mu.RLock()
@@ -491,10 +492,12 @@ func (a *agent) Forward(ctx context.Context, upstream *Upstream, opts ...Endpoin
 	}
 	endpoint.upstream.Store(target)
 
+	// List the endpoint before it takes connections, so that event handlers
+	// find it in Endpoints
+	a.addEndpoint(endpoint)
+
 	// Start the forwarding process
 	endpoint.start(ctx)
-
-	a.addEndpoint(endpoint)
 
 	return endpoint, nil
 }
