@@ -43,8 +43,9 @@ endpoint on ngrok's cloud service with a randomly-assigned URL. The ngrok URL
 provided when running this example is accessible by anyone with an internet
 connection.
 
-You need an ngrok authtoken to run the following example, which you can get from
-the [ngrok dashboard](https://dashboard.ngrok.com/get-started/your-authtoken).
+You need an ngrok access token with the `tunnel:start` scope to run the following
+example. Create one on the [Access Tokens page](https://dashboard.ngrok.com/access-tokens)
+of the ngrok dashboard.
 
 Run this example with the following command:
 

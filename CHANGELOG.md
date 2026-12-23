@@ -1,3 +1,11 @@
+## Unreleased
+
+Docs:
+
+- Recommend access tokens with the `tunnel:start` scope instead of authtokens.
+  Set `NGROK_AUTHTOKEN` or call `WithAuthtoken` with the access token.
+  Authtokens still work.
+
 ## 2.2.1
 
 Fixes:

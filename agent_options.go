@@ -76,10 +76,13 @@ func WithAgentConnectURL(addr string) AgentOption {
 	}
 }
 
-// WithAuthtoken specifies the authtoken to use for authenticating to the
+// WithAuthtoken specifies the credential to use for authenticating to the
 // ngrok cloud service during Connect.
 //
-// See https://ngrok.com/docs/agent/#authtokens
+// Use an access token with the tunnel:start scope. Create one on the Access
+// Tokens page of the ngrok dashboard: https://dashboard.ngrok.com/access-tokens
+//
+// See https://ngrok.com/docs/iam/access-tokens
 func WithAuthtoken(token string) AgentOption {
 	return func(opts *agentOpts) {
 		opts.authtoken = token
