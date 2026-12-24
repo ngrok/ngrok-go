@@ -361,6 +361,8 @@ func TestGetHost(t *testing.T) {
 			switch req.GetHost() {
 			case "missing.private":
 				resp.Error = &pbpd.Error{Code: errCodeEndpointNotFound, Message: "no such host"}
+			case "unauthorized.private":
+				resp.Error = &pbpd.Error{Code: errCodeUnauthorized, Message: "unauthorized"}
 			case "servfail.private":
 				// A non-not-found in-band error.
 				resp.Error = &pbpd.Error{Code: "ERR_NGROK_999", Message: "lookup failed"}
@@ -407,8 +409,19 @@ func TestGetHost(t *testing.T) {
 			if nerr.Code() != "ERR_NGROK_999" {
 				t.Fatalf("GetHost(servfail.private) code = %q, want %q", nerr.Code(), "ERR_NGROK_999")
 			}
-			if exists, err := sess.GetHost(ctx, "denied.private"); err == nil || exists {
+			if IsAuthError(err) {
+				t.Fatalf("IsAuthError(%v) = true for a non-auth code", err)
+			}
+			if _, err := sess.GetHost(ctx, "unauthorized.private"); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(GetHost in-band unauthorized %v) = false", err)
+			}
+			exists, err = sess.GetHost(ctx, "denied.private")
+			if err == nil || exists {
 				t.Fatalf("GetHost(denied.private) = (%v, %v), want (false, non-nil)", exists, err)
+			}
+			assertStatusError(t, err, "/get-host", http.StatusUnauthorized, "unauthorized")
+			if IsAuthError(err) {
+				t.Fatalf("IsAuthError(%v) = true for a /get-host 401 on a live session", err)
 			}
 		})
 	}
@@ -619,7 +632,348 @@ func TestSessionTrailerError(t *testing.T) {
 			if !strings.Contains(nerr.Error(), "session rejected") {
 				t.Fatalf("Error() = %q, want to contain message", nerr.Error())
 			}
+			if IsAuthError(err) {
+				t.Fatalf("IsAuthError(%v) = true for a non-auth code", err)
+			}
 		})
+	}
+}
+
+// TestStatusError proves a non-200 reply from each private-dial endpoint
+// surfaces as a *StatusError over both transports, keeping the old text.
+func TestStatusError(t *testing.T) {
+	cert := genTLSCert(t)
+
+	// rejectSession answers /session with status and body.
+	rejectSession := func(status int, body string) http.Handler {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, body, status)
+		})
+		return mux
+	}
+
+	for _, tc := range []struct {
+		name  string
+		proto Protocol
+	}{
+		{"h2", ProtocolH2},
+		{"quic", ProtocolQUIC},
+	} {
+		t.Run(tc.name+"/session", func(t *testing.T) {
+			resetSticky()
+			cfg := configForProtocol(t, tc.proto, cert, rejectSession(http.StatusForbidden, "account suspended"))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			dialer := New(cfg)
+			defer dialer.Close() //nolint:errcheck
+
+			err := dialer.Connect(ctx)
+			assertStatusError(t, err, "/session", http.StatusForbidden, "account suspended")
+			// The auth rejection is still marked fatal, so reconnects stop.
+			var fatal *authFatalError
+			if !errors.As(err, &fatal) {
+				t.Fatalf("errors.As(%v, *authFatalError) = false", err)
+			}
+
+			// DialContext on the unconnected Dialer wraps the Connect error
+			// in a *net.OpError; the StatusError is still reachable.
+			_, err = dialer.DialContext(ctx, "tcp", "foo.private:80")
+			assertStatusError(t, err, "/session", http.StatusForbidden, "account suspended")
+			if !IsAuthError(err) {
+				t.Fatalf("IsAuthError(%v) = false for a /session 403", err)
+			}
+		})
+
+		t.Run(tc.name+"/dial", func(t *testing.T) {
+			resetSticky()
+			var hits atomic.Int64
+			mux := http.NewServeMux()
+			mux.Handle("/session", privateDialHandler(&hits))
+			mux.HandleFunc("/dial", func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "dial denied", http.StatusUnauthorized)
+			})
+			sess := mustConnect(t, configForProtocol(t, tc.proto, cert, mux))
+			defer sess.Close() //nolint:errcheck
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := sess.DialContext(ctx, "tcp", "foo.private:80")
+			var oerr *net.OpError
+			if !errors.As(err, &oerr) {
+				t.Fatalf("DialContext error %T %v, want *net.OpError", err, err)
+			}
+			assertStatusError(t, err, "/dial", http.StatusUnauthorized, "dial denied")
+			if IsAuthError(err) {
+				t.Fatalf("IsAuthError(%v) = true for a /dial 401 on a live session", err)
+			}
+		})
+	}
+
+	t.Run("race/both transports", func(t *testing.T) {
+		resetSticky()
+		quicAddr := startH3Server(t, cert, rejectSession(http.StatusServiceUnavailable, "quic down"))
+		h2Addr := startH2Server(t, cert, rejectSession(http.StatusUnauthorized, "h2 denied"))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		dialer := New(Config{
+			QUICServerAddr: quicAddr,
+			H2ServerAddr:   h2Addr,
+			AuthToken:      "test-token",
+			TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+		})
+		defer dialer.Close() //nolint:errcheck
+
+		err := dialer.Connect(ctx)
+		if err == nil {
+			t.Fatal("Connect succeeded, want both transports to fail")
+		}
+		want := "private-dial: both transports failed: " +
+			"quic=private-dial /session status 503: quic down, " +
+			"h2=private-dial /session status 401: h2 denied"
+		if err.Error() != want {
+			t.Fatalf("Error() = %q, want %q", err.Error(), want)
+		}
+		// errors.As searches the QUIC failure first.
+		assertStatusError(t, err, "/session", http.StatusServiceUnavailable, "quic down")
+		// Both failures stay reachable for a caller that walks the tree.
+		got := allStatusErrors(err)
+		if len(got) != 2 || got[1].StatusCode != http.StatusUnauthorized || got[1].Body != "h2 denied" {
+			t.Fatalf("allStatusErrors = %+v, want the QUIC 503 then the HTTP/2 401", got)
+		}
+		// errors.As stops at the 503; IsAuthError still sees the 401.
+		if !IsAuthError(err) {
+			t.Fatalf("IsAuthError(%v) = false, want the HTTP/2 401 found", err)
+		}
+	})
+}
+
+// TestRaceHidesAttemptTimeout proves that when the QUIC attempt runs out of
+// its own dial timeout and HTTP/2 is rejected, the combined error reports the
+// HTTP/2 StatusError but not context.DeadlineExceeded, since the caller's ctx
+// never expired.
+func TestRaceHidesAttemptTimeout(t *testing.T) {
+	resetSticky()
+	cert := genTLSCert(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "h2 denied", http.StatusUnauthorized)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialer := New(Config{
+		QUICServerAddr: blackholeUDPAddr(t),
+		H2ServerAddr:   startH2Server(t, cert, mux),
+		AuthToken:      "test-token",
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+	})
+	defer dialer.Close() //nolint:errcheck
+
+	err := dialer.Connect(ctx)
+	if err == nil {
+		t.Fatal("Connect succeeded, want both transports to fail")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("caller ctx expired (%v); the test needs it alive", ctx.Err())
+	}
+	if !strings.Contains(err.Error(), "both transports failed") {
+		t.Fatalf("Error() = %q, want the combined race error", err.Error())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(%v, DeadlineExceeded) = true, want the attempt timeout hidden", err)
+	}
+	assertStatusError(t, err, "/session", http.StatusUnauthorized, "h2 denied")
+	if !IsAuthError(err) {
+		t.Fatalf("IsAuthError(%v) = false", err)
+	}
+}
+
+// TestIsAuthErrorTrailer proves an unauthorized code reported via the
+// /session or /dial trailers, the form the server uses, is an auth error from
+// Connect, from DialContext, and through a race where the other transport
+// failed for another reason.
+func TestIsAuthErrorTrailer(t *testing.T) {
+	cert := genTLSCert(t)
+
+	rejectWithTrailer := func(w http.ResponseWriter, code, msg string) {
+		w.Header().Set(http.TrailerPrefix+dialErrorCodeTrailer, code)
+		w.Header().Set(http.TrailerPrefix+dialErrorMessageTrailer, msg)
+		w.WriteHeader(http.StatusOK)
+		flush(w)
+	}
+	sessionHandler := func(code string) http.Handler {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+			var req pbpd.SessionReq
+			if err := protodelimUnmarshaler.UnmarshalFrom(bufio.NewReader(r.Body), &req); err != nil {
+				http.Error(w, "bad SessionReq", http.StatusBadRequest)
+				return
+			}
+			rejectWithTrailer(w, code, "rejected")
+		})
+		return mux
+	}
+
+	for _, tc := range []struct {
+		name  string
+		proto Protocol
+	}{
+		{"h2", ProtocolH2},
+		{"quic", ProtocolQUIC},
+	} {
+		t.Run(tc.name+"/session", func(t *testing.T) {
+			resetSticky()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			dialer := New(configForProtocol(t, tc.proto, cert, sessionHandler(errCodeUnauthorized)))
+			defer dialer.Close() //nolint:errcheck
+
+			if err := dialer.Connect(ctx); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(Connect error %v) = false", err)
+			}
+			if _, err := dialer.DialContext(ctx, "tcp", "foo.private:80"); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(DialContext error %v) = false", err)
+			}
+		})
+
+		t.Run(tc.name+"/dial", func(t *testing.T) {
+			resetSticky()
+			var hits atomic.Int64
+			mux := http.NewServeMux()
+			mux.Handle("/session", privateDialHandler(&hits))
+			mux.HandleFunc("/dial", func(w http.ResponseWriter, r *http.Request) {
+				var dreq pbpd.DialReq
+				if err := protodelimUnmarshaler.UnmarshalFrom(bufio.NewReader(r.Body), &dreq); err != nil {
+					http.Error(w, "bad DialReq", http.StatusBadRequest)
+					return
+				}
+				rejectWithTrailer(w, errCodeUnauthorized, "unauthorized")
+			})
+			sess := mustConnect(t, configForProtocol(t, tc.proto, cert, mux))
+			defer sess.Close() //nolint:errcheck
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := sess.DialContext(ctx, "tcp", "foo.private:80"); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(DialContext error %v) = false", err)
+			}
+		})
+	}
+
+	t.Run("race/auth on HTTP/2 only", func(t *testing.T) {
+		resetSticky()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		dialer := New(Config{
+			QUICServerAddr: startH3Server(t, cert, sessionHandler(errCodeSessionDraining)),
+			H2ServerAddr:   startH2Server(t, cert, sessionHandler(errCodeUnauthorized)),
+			AuthToken:      "test-token",
+			TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+		})
+		defer dialer.Close() //nolint:errcheck
+
+		err := dialer.Connect(ctx)
+		if !strings.Contains(fmt.Sprint(err), "both transports failed") {
+			t.Fatalf("Connect error = %v, want the combined race error", err)
+		}
+		var nerr Error
+		if !errors.As(err, &nerr) || nerr.Code() != errCodeSessionDraining {
+			t.Fatalf("errors.As found %v, want the QUIC draining code first", nerr)
+		}
+		if !IsAuthError(err) {
+			t.Fatalf("IsAuthError(%v) = false, want the HTTP/2 unauthorized code found", err)
+		}
+	})
+}
+
+// TestIsAuthErrorAfterRevocation proves a token revoked mid-session stops the
+// Dialer: the control stream ends, every reconnect's /session is rejected with
+// the unauthorized code in the trailers, and Done closes with an Err that
+// IsAuthError reports, as later DialContext and GetHost errors are.
+func TestIsAuthErrorAfterRevocation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		proto Protocol
+	}{
+		{"h2", ProtocolH2},
+		{"quic", ProtocolQUIC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetSticky()
+			cert := genTLSCert(t)
+			var sessionN atomic.Int32
+			revoke := make(chan struct{})
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+				n := sessionN.Add(1)
+				var req pbpd.SessionReq
+				if err := protodelimUnmarshaler.UnmarshalFrom(bufio.NewReader(r.Body), &req); err != nil {
+					http.Error(w, "bad SessionReq", http.StatusBadRequest)
+					return
+				}
+				if n > 1 {
+					w.Header().Set(http.TrailerPrefix+dialErrorCodeTrailer, errCodeUnauthorized)
+					w.Header().Set(http.TrailerPrefix+dialErrorMessageTrailer, "authtoken revoked")
+					w.WriteHeader(http.StatusOK)
+					flush(w)
+					return
+				}
+				if _, err := protodelim.MarshalTo(w, &pbpd.SessionAck{ServerId: "srv-1"}); err != nil {
+					return
+				}
+				flush(w)
+				select {
+				case <-revoke:
+				case <-r.Context().Done():
+				}
+			})
+
+			sess := mustConnect(t, configForProtocol(t, tc.proto, cert, mux))
+			defer sess.Close() //nolint:errcheck
+			close(revoke)
+
+			select {
+			case <-sess.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Done not closed after revocation; %d /session attempts", sessionN.Load())
+			}
+			if err := sess.Err(); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(Err() %v) = false", err)
+			}
+			if n := sessionN.Load(); n != 2 {
+				t.Fatalf("/session attempts = %d, want 2 (no retry after the rejection)", n)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := sess.DialContext(ctx, "tcp", "foo.private:80"); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(DialContext error %v) = false", err)
+			}
+			if _, err := sess.GetHost(ctx, "foo.private"); !IsAuthError(err) {
+				t.Fatalf("IsAuthError(GetHost error %v) = false", err)
+			}
+		})
+	}
+}
+
+// assertStatusError fails unless errors.As finds a *StatusError in err with
+// the given fields, and err's text still ends with the old status message.
+func assertStatusError(t *testing.T, err error, path string, status int, body string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want a %d StatusError for %s", status, path)
+	}
+	var serr *StatusError
+	if !errors.As(err, &serr) {
+		t.Fatalf("errors.As(%v, *StatusError) = false", err)
+	}
+	want := StatusError{Path: path, StatusCode: status, Body: body}
+	if *serr != want {
+		t.Fatalf("StatusError = %+v, want %+v", *serr, want)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("private-dial %s status %d: %s", path, status, body)) {
+		t.Fatalf("Error() = %q, want the old status text", err.Error())
 	}
 }
 
