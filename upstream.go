@@ -52,16 +52,26 @@ func (u *Upstream) target() (*upstreamTarget, error) {
 }
 
 // expandUpstreamAddr turns a port number or a host with an optional port into a
-// URL. As in the ngrok agent, the scheme defaults to http. Empty addresses and
-// paths stay as they are: only a custom dialer can give them a meaning.
+// URL. As in the ngrok agent, the scheme defaults to http. Other addresses stay
+// as they are: URLs, and the empty addresses, paths and URLs without "//" that
+// only a custom dialer can give a meaning.
 func expandUpstreamAddr(addr string) string {
-	if _, err := strconv.ParseUint(addr, 10, 16); err == nil {
+	if isPort(addr) {
 		return "http://localhost:" + addr
 	}
 	if addr == "" || strings.HasPrefix(addr, "/") || strings.Contains(addr, "://") {
 		return addr
 	}
+	host, _, _ := strings.Cut(addr, "/")
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") && !isPort(host[i+1:]) {
+		return addr // a scheme, as in unix:service.sock
+	}
 	return "http://" + addr
+}
+
+func isPort(s string) bool {
+	_, err := strconv.ParseUint(s, 10, 16)
+	return err == nil
 }
 
 // UpstreamOption configures an Upstream instance.

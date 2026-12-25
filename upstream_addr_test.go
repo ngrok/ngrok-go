@@ -19,12 +19,16 @@ func TestUpstreamAddressFormats(t *testing.T) {
 		"example.com:8080":      "http://example.com:8080",
 		"127.0.0.1:8080":        "http://127.0.0.1:8080",
 		"[::1]:8080":            "http://[::1]:8080",
+		"[::1]":                 "http://[::1]",
+		"example.com:8080/api":  "http://example.com:8080/api",
 		"example.com":           "http://example.com",
 		"http://example.com":    "http://example.com",
 		"https://example.com":   "https://example.com",
 		"tcp://localhost:22":    "tcp://localhost:22",
 		"file:///srv/www":       "file:///srv/www",
 		"/var/run/service.sock": "/var/run/service.sock",
+		"unix:service.sock":     "unix:service.sock",
+		"unix:/run/a.sock":      "unix:/run/a.sock",
 		"":                      "",
 	} {
 		target, err := WithUpstream(addr).target()
@@ -50,5 +54,14 @@ func TestForwardToPortAndHostAddresses(t *testing.T) {
 			require.NoError(t, client.Close())
 			require.NoError(t, f.Close())
 		}
+	}
+}
+
+func TestForwardKeepsAddressesForCustomDialers(t *testing.T) {
+	dialer := dialerTo(t, bodyServer(t, "from upstream"))
+	for _, addr := range []string{"unix:service.sock", "unix:/run/a.sock", "/var/run/service.sock", ""} {
+		e := forward(t, WithUpstream(addr, WithUpstreamDialer(dialer)))
+		httpsEndpoint(e)
+		assert.Equal(t, "from upstream", get(t, e), addr)
 	}
 }
