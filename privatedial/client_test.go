@@ -1014,6 +1014,17 @@ func allStatusErrors(err error) []*StatusError {
 	return out
 }
 
+func TestSetFatalAfterCloseKeepsSessionClosed(t *testing.T) {
+	s := newTestSession(t, sequentialOpener())
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	s.setFatal(&authFatalError{err: &serverError{code: errCodeUnauthorized}})
+	if err := s.Err(); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("Err() = %v, want ErrSessionClosed after Close", err)
+	}
+}
+
 func TestHideAttemptTimeout(t *testing.T) {
 	attemptErr := fmt.Errorf("private-dial /session: %w", context.DeadlineExceeded)
 	expired, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
@@ -1026,6 +1037,15 @@ func TestHideAttemptTimeout(t *testing.T) {
 		}
 		if err.Error() != attemptErr.Error() {
 			t.Fatalf("Error() = %q, want %q", err.Error(), attemptErr.Error())
+		}
+	})
+
+	t.Run("stays hidden when the caller cancels afterwards", func(t *testing.T) {
+		cancelled, cancelCaller := context.WithCancel(context.Background())
+		cancelCaller()
+		err := hideAttemptTimeout(cancelled, expired, attemptErr)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("errors.Is(%v, DeadlineExceeded) = true, want the attempt timeout hidden", err)
 		}
 	})
 

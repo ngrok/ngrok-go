@@ -488,10 +488,11 @@ func bothTransportsFailed(quicErr, h2Err error) error {
 // hideAttemptTimeout hides context.DeadlineExceeded in err when it came from a
 // race attempt's own dialTimeout rather than from the caller's ctx. The caller
 // did not set that deadline, so errors.Is(err, context.DeadlineExceeded) must
-// not report it once the race wraps both failures. The text is unchanged. A
-// deadline or cancellation from the caller's ctx is left visible.
+// not report it once the race wraps both failures. The text is unchanged. It
+// stays hidden if the caller cancelled ctx afterwards; it is left visible only
+// when the caller's own deadline expired.
 func hideAttemptTimeout(ctx, attemptCtx context.Context, err error) error {
-	if ctx.Err() == nil && attemptCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) && attemptCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
 		return &attemptTimeoutError{msg: err.Error()}
 	}
 	return err
@@ -872,8 +873,9 @@ type connectAttempt struct {
 
 // Connect forces the Dialer to establish its connection to the server,
 // returning any fatal authentication or session errors. A server error
-// reported in the response trailers is an [Error]; a non-200 response is a
-// *[StatusError]. When the Dialer races HTTP/3 against HTTP/2 and both fail,
+// reported in the response trailers carries an [Error] and a non-200 response
+// a *[StatusError]; recover either with errors.As, since an auth rejection
+// may arrive wrapped. When the Dialer races HTTP/3 against HTTP/2 and both fail,
 // the error wraps both failures, so errors.Is and errors.As search the HTTP/3
 // failure first and then the HTTP/2 one. It is safe to call
 // concurrently and repeatedly: concurrent calls coalesce onto a single
@@ -1411,7 +1413,9 @@ func (d *Dialer) removeCurrent(cur *sessionConn) {
 
 func (d *Dialer) setFatal(err error) {
 	d.mu.Lock()
-	if d.fatalErr == nil {
+	// Close cancels d.ctx before it takes d.mu, so a fatal error that arrives
+	// after Close is dropped and Err keeps reporting ErrSessionClosed.
+	if d.fatalErr == nil && d.ctx.Err() == nil {
 		d.fatalErr = err
 		d.doneOnce.Do(func() { close(d.done) })
 	}
