@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -43,11 +44,34 @@ func (u *Upstream) Dialer() Dialer { return u.dialer }
 
 // target parses u's address into where a forwarder sends connections.
 func (u *Upstream) target() (*upstreamTarget, error) {
-	addr, err := url.Parse(u.addr)
+	addr, err := url.Parse(expandUpstreamAddr(u.addr))
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream URL: %w", err)
 	}
 	return &upstreamTarget{url: addr, dialer: u.dialer, tlsClientConfig: u.tlsClientConfig}, nil
+}
+
+// expandUpstreamAddr turns a port number or a host with an optional port into a
+// URL. As in the ngrok agent, the scheme defaults to http. Other addresses stay
+// as they are: URLs, and the empty addresses, paths and URLs without "//" that
+// only a custom dialer can give a meaning.
+func expandUpstreamAddr(addr string) string {
+	if isPort(addr) {
+		return "http://localhost:" + addr
+	}
+	if addr == "" || strings.HasPrefix(addr, "/") || strings.Contains(addr, "://") {
+		return addr
+	}
+	host, _, _ := strings.Cut(addr, "/")
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") && !isPort(host[i+1:]) {
+		return addr // a scheme, as in unix:service.sock
+	}
+	return "http://" + addr
+}
+
+func isPort(s string) bool {
+	_, err := strconv.ParseUint(s, 10, 16)
+	return err == nil
 }
 
 // UpstreamOption configures an Upstream instance.
@@ -58,6 +82,8 @@ type UpstreamOption func(*Upstream)
 // - "80" (a port number for local services)
 // - "example.com:8080" (a host:port combination)
 // - "http://example.com" (a full URL)
+//
+// The scheme defaults to http.
 func WithUpstream(addr string, opts ...UpstreamOption) *Upstream {
 	opt := &Upstream{addr: addr}
 	for _, o := range opts {
