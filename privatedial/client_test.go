@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -197,7 +198,8 @@ func TestReconnectOnAbruptError(t *testing.T) {
 func TestAuthFatalStopsReconnect(t *testing.T) {
 	first := newFakeConn("conn-1")
 	var calls atomic.Int32
-	fatal := &authFatalError{status: http.StatusUnauthorized, err: errors.New("bad token")}
+	serr := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized, Body: "bad token"}
+	fatal := &authFatalError{status: http.StatusUnauthorized, err: serr}
 	openFn := func(context.Context) (*sessionConn, error) {
 		i := calls.Add(1)
 		if i == 1 {
@@ -222,6 +224,12 @@ func TestAuthFatalStopsReconnect(t *testing.T) {
 	if err := s.Err(); !errors.Is(err, fatal) {
 		t.Fatalf("Err = %v, want auth fatal", err)
 	}
+	if got := new(*StatusError); !errors.As(s.Err(), got) || *got != serr {
+		t.Fatalf("errors.As(Err(), *StatusError) did not find %+v", serr)
+	}
+	if !IsAuthError(s.Err()) {
+		t.Fatalf("IsAuthError(Err()) = false for %v", s.Err())
+	}
 
 	_, err := s.DialContext(context.Background(), "tcp", "x.private:80")
 	if err == nil {
@@ -233,6 +241,9 @@ func TestAuthFatalStopsReconnect(t *testing.T) {
 	}
 	if !errors.Is(err, fatal) {
 		t.Fatalf("error = %v, want auth fatal", err)
+	}
+	if got := new(*StatusError); !errors.As(err, got) || *got != serr {
+		t.Fatalf("errors.As(DialContext error, *StatusError) did not find %+v", serr)
 	}
 }
 
@@ -893,6 +904,255 @@ func TestBothTransportsFailed(t *testing.T) {
 		err := bothTransportsFailed(errors.New("quic boom"), errors.New("h2 boom"))
 		if !strings.Contains(err.Error(), "quic=quic boom") || !strings.Contains(err.Error(), "h2=h2 boom") {
 			t.Fatalf("want combined error, got %q", err.Error())
+		}
+	})
+
+	t.Run("combined text is unchanged", func(t *testing.T) {
+		quicErr := &StatusError{Path: "/session", StatusCode: http.StatusServiceUnavailable, Body: "quic down"}
+		h2Err := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized, Body: "h2 denied"}
+		want := "private-dial: both transports failed: " +
+			"quic=private-dial /session status 503: quic down, " +
+			"h2=private-dial /session status 401: h2 denied"
+		if got := bothTransportsFailed(quicErr, h2Err).Error(); got != want {
+			t.Fatalf("Error() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("errors.As finds a StatusError in the QUIC failure", func(t *testing.T) {
+		quicErr := &authFatalError{
+			status: http.StatusForbidden,
+			err:    &StatusError{Path: "/session", StatusCode: http.StatusForbidden, Body: "no"},
+		}
+		h2Err := fmt.Errorf("private-dial: tls dial: %w", syscall.ECONNREFUSED)
+		err := bothTransportsFailed(quicErr, h2Err)
+		var serr *StatusError
+		if !errors.As(err, &serr) {
+			t.Fatalf("errors.As(%q, *StatusError) = false", err)
+		}
+		if serr.StatusCode != http.StatusForbidden || serr.Path != "/session" {
+			t.Fatalf("StatusError = %+v, want 403 on /session", serr)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("errors.Is(%q, ECONNREFUSED) = false, want the HTTP/2 failure reachable", err)
+		}
+	})
+
+	t.Run("errors.As finds a StatusError in the HTTP/2 failure", func(t *testing.T) {
+		quicErr := fmt.Errorf("private-dial /session: %w", context.DeadlineExceeded)
+		h2Err := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized, Body: "bad token"}
+		err := bothTransportsFailed(quicErr, h2Err)
+		var serr *StatusError
+		if !errors.As(err, &serr) {
+			t.Fatalf("errors.As(%q, *StatusError) = false", err)
+		}
+		if serr != h2Err {
+			t.Fatalf("StatusError = %+v, want the HTTP/2 failure %+v", serr, h2Err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("errors.Is(%q, DeadlineExceeded) = false, want the QUIC failure reachable", err)
+		}
+	})
+
+	t.Run("errors.As finds the QUIC failure first", func(t *testing.T) {
+		quicErr := &StatusError{Path: "/session", StatusCode: http.StatusServiceUnavailable}
+		h2Err := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized}
+		err := bothTransportsFailed(quicErr, h2Err)
+		var serr *StatusError
+		if !errors.As(err, &serr) || serr != quicErr {
+			t.Fatalf("errors.As found %+v, want the QUIC failure %+v", serr, quicErr)
+		}
+		if got := allStatusErrors(err); len(got) != 2 || got[0] != quicErr || got[1] != h2Err {
+			t.Fatalf("allStatusErrors = %+v, want both failures in order", got)
+		}
+	})
+
+	t.Run("different codes keep both and expose the QUIC code", func(t *testing.T) {
+		other := &serverError{code: "ERR_NGROK_706", message: "not found"}
+		err := bothTransportsFailed(sameQUIC, other)
+		var nerr Error
+		if !errors.As(err, &nerr) || nerr.Code() != "ERR_NGROK_4040" {
+			t.Fatalf("errors.As(%q, Error) = %v, want the QUIC code ERR_NGROK_4040", err, nerr)
+		}
+	})
+
+	t.Run("a nil failure is left out", func(t *testing.T) {
+		h2Err := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized}
+		err := bothTransportsFailed(nil, h2Err)
+		u, ok := err.(interface{ Unwrap() []error })
+		if !ok {
+			t.Fatalf("%T has no Unwrap() []error", err)
+		}
+		if got := u.Unwrap(); len(got) != 1 || got[0] != h2Err {
+			t.Fatalf("Unwrap() = %v, want only the HTTP/2 failure", got)
+		}
+	})
+}
+
+// allStatusErrors walks every branch of err's tree and returns each
+// StatusError it finds, in errors.As search order. It shows how a caller can
+// see every transport's status, not only the first one errors.As finds.
+func allStatusErrors(err error) []*StatusError {
+	var out []*StatusError
+	var walk func(error)
+	walk = func(err error) {
+		if err == nil {
+			return
+		}
+		if serr, ok := err.(*StatusError); ok {
+			out = append(out, serr)
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() error }:
+			walk(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, e := range u.Unwrap() {
+				walk(e)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+func TestSetFatalAfterCloseKeepsSessionClosed(t *testing.T) {
+	s := newTestSession(t, sequentialOpener())
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	s.setFatal(&authFatalError{err: &serverError{code: errCodeUnauthorized}})
+	if err := s.Err(); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("Err() = %v, want ErrSessionClosed after Close", err)
+	}
+}
+
+func TestHideAttemptTimeout(t *testing.T) {
+	attemptErr := fmt.Errorf("private-dial /session: %w", context.DeadlineExceeded)
+	expired, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancel()
+
+	t.Run("hides the attempt's own deadline and keeps the text", func(t *testing.T) {
+		err := hideAttemptTimeout(context.Background(), expired, attemptErr)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("errors.Is(%v, DeadlineExceeded) = true, want the attempt timeout hidden", err)
+		}
+		if err.Error() != attemptErr.Error() {
+			t.Fatalf("Error() = %q, want %q", err.Error(), attemptErr.Error())
+		}
+	})
+
+	t.Run("stays hidden when the caller cancels afterwards", func(t *testing.T) {
+		cancelled, cancelCaller := context.WithCancel(context.Background())
+		cancelCaller()
+		err := hideAttemptTimeout(cancelled, expired, attemptErr)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("errors.Is(%v, DeadlineExceeded) = true, want the attempt timeout hidden", err)
+		}
+	})
+
+	t.Run("keeps the caller's deadline", func(t *testing.T) {
+		if err := hideAttemptTimeout(expired, expired, attemptErr); err != attemptErr {
+			t.Fatalf("err = %v, want the attempt error unchanged", err)
+		}
+	})
+
+	t.Run("keeps other errors", func(t *testing.T) {
+		serr := &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized}
+		if err := hideAttemptTimeout(context.Background(), expired, serr); err != serr {
+			t.Fatalf("err = %v, want the StatusError unchanged", err)
+		}
+	})
+}
+
+func TestIsAuthError(t *testing.T) {
+	unauthorized := &serverError{
+		code:    errCodeUnauthorized,
+		message: "bad token",
+		wrapped: netSentinelForCode(errCodeUnauthorized),
+	}
+	draining := &serverError{
+		code:    errCodeSessionDraining,
+		message: "draining",
+		wrapped: netSentinelForCode(errCodeSessionDraining),
+	}
+	status := func(path string, code int) *StatusError {
+		return &StatusError{Path: path, StatusCode: code}
+	}
+	timeout := fmt.Errorf("private-dial /session: %w", context.DeadlineExceeded)
+	opErr := func(err error) error {
+		return &net.OpError{Op: "dial", Net: "tcp", Err: err}
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"plain error", errors.New("boom"), false},
+		{"typed nil StatusError", (*StatusError)(nil), false},
+		{"unauthorized code", unauthorized, true},
+		{"draining code", draining, false},
+		{"other code", &serverError{code: "ERR_NGROK_999"}, false},
+		{"refused connect alone", &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}, false},
+		{"401 on /session", status("/session", http.StatusUnauthorized), true},
+		{"403 on /session", status("/session", http.StatusForbidden), true},
+		{"401 on /dial", status("/dial", http.StatusUnauthorized), false},
+		{"403 on /get-host", status("/get-host", http.StatusForbidden), false},
+		{"503 on /session", status("/session", http.StatusServiceUnavailable), false},
+		{"407 on /session", status("/session", http.StatusProxyAuthRequired), false},
+		{"auth fatal around 401", &authFatalError{status: http.StatusUnauthorized, err: status("/session", http.StatusUnauthorized)}, true},
+		{"op error around unauthorized code", opErr(unauthorized), true},
+		{"op error around /session 403", opErr(status("/session", http.StatusForbidden)), true},
+		{"op error around /dial 403", opErr(status("/dial", http.StatusForbidden)), false},
+		{"auth fatal around unauthorized code", &authFatalError{err: unauthorized}, true},
+		{"foreign type with code 709", foreignCodeError{}, false},
+		{"op error around draining", opErr(draining), false},
+		{"race: same code collapses", bothTransportsFailed(unauthorized, unauthorized), true},
+		{"race: auth in HTTP/2 only", bothTransportsFailed(timeout, unauthorized), true},
+		{"race: auth in HTTP/3 only", bothTransportsFailed(status("/session", http.StatusForbidden), errors.New("h2 boom")), true},
+		{"race: 503 then 401", bothTransportsFailed(status("/session", http.StatusServiceUnavailable), status("/session", http.StatusUnauthorized)), true},
+		{"race: neither is auth", bothTransportsFailed(draining, status("/session", http.StatusBadGateway)), false},
+		{"race inside op error", opErr(bothTransportsFailed(timeout, status("/session", http.StatusUnauthorized))), true},
+		{"errors.Join", errors.Join(errors.New("a"), fmt.Errorf("b: %w", unauthorized)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAuthError(tc.err); got != tc.want {
+				t.Fatalf("IsAuthError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// foreignCodeError has a Code method returning the unauthorized code but is
+// not one of this package's errors.
+type foreignCodeError struct{}
+
+func (foreignCodeError) Error() string { return "foreign" }
+func (foreignCodeError) Code() string  { return errCodeUnauthorized }
+
+func TestNewStatusError(t *testing.T) {
+	t.Run("keeps the old error text", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader("  forbidden\n")),
+		}
+		serr := newStatusError("/get-host", resp)
+		want := StatusError{Path: "/get-host", StatusCode: http.StatusForbidden, Body: "forbidden"}
+		if *serr != want {
+			t.Fatalf("StatusError = %+v, want %+v", *serr, want)
+		}
+		if got := serr.Error(); got != "private-dial /get-host status 403: forbidden" {
+			t.Fatalf("Error() = %q", got)
+		}
+	})
+
+	t.Run("caps the body", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusBadGateway,
+			Body:       io.NopCloser(strings.NewReader(strings.Repeat("x", 4*maxStatusErrorBody))),
+		}
+		if got := len(newStatusError("/dial", resp).Body); got != maxStatusErrorBody {
+			t.Fatalf("len(Body) = %d, want %d", got, maxStatusErrorBody)
 		}
 	})
 }
