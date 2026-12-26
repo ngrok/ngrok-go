@@ -1019,7 +1019,7 @@ func TestSetFatalAfterCloseKeepsSessionClosed(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	s.setFatal(&authFatalError{err: &serverError{code: errCodeUnauthorized}})
+	s.setFatal(&authFatalError{status: http.StatusUnauthorized, err: &StatusError{Path: "/session", StatusCode: http.StatusUnauthorized}})
 	if err := s.Err(); !errors.Is(err, ErrSessionClosed) {
 		t.Fatalf("Err() = %v, want ErrSessionClosed after Close", err)
 	}

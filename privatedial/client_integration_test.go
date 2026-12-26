@@ -886,11 +886,12 @@ func TestIsAuthErrorTrailer(t *testing.T) {
 	})
 }
 
-// TestIsAuthErrorAfterRevocation proves a token revoked mid-session stops the
-// Dialer: the control stream ends, every reconnect's /session is rejected with
-// the unauthorized code in the trailers, and Done closes with an Err that
-// IsAuthError reports, as later DialContext and GetHost errors are.
-func TestIsAuthErrorAfterRevocation(t *testing.T) {
+// TestUnauthorizedReconnectKeepsRetrying proves an unauthorized code on
+// /session never stops the Dialer: the server also sends it when it briefly
+// cannot verify credentials. The control stream ends, the next reconnects are
+// rejected with the code in the trailers, and once the server accepts again
+// the Dialer reconnects with Err still nil.
+func TestUnauthorizedReconnectKeepsRetrying(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		proto Protocol
@@ -902,7 +903,8 @@ func TestIsAuthErrorAfterRevocation(t *testing.T) {
 			resetSticky()
 			cert := genTLSCert(t)
 			var sessionN atomic.Int32
-			revoke := make(chan struct{})
+			drop := make(chan struct{})
+			const rejected = 4 // /session attempts 2 through 4 get the code
 
 			mux := http.NewServeMux()
 			mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
@@ -912,46 +914,38 @@ func TestIsAuthErrorAfterRevocation(t *testing.T) {
 					http.Error(w, "bad SessionReq", http.StatusBadRequest)
 					return
 				}
-				if n > 1 {
+				if n > 1 && n <= rejected {
 					w.Header().Set(http.TrailerPrefix+dialErrorCodeTrailer, errCodeUnauthorized)
-					w.Header().Set(http.TrailerPrefix+dialErrorMessageTrailer, "authtoken revoked")
+					w.Header().Set(http.TrailerPrefix+dialErrorMessageTrailer, "cannot verify credentials")
 					w.WriteHeader(http.StatusOK)
 					flush(w)
 					return
 				}
-				if _, err := protodelim.MarshalTo(w, &pbpd.SessionAck{ServerId: "srv-1"}); err != nil {
+				if _, err := protodelim.MarshalTo(w, &pbpd.SessionAck{ServerId: fmt.Sprintf("srv-%d", n)}); err != nil {
 					return
 				}
 				flush(w)
-				select {
-				case <-revoke:
-				case <-r.Context().Done():
+				if n == 1 {
+					select {
+					case <-drop:
+					case <-r.Context().Done():
+					}
+					return
 				}
+				<-r.Context().Done()
 			})
 
 			sess := mustConnect(t, configForProtocol(t, tc.proto, cert, mux))
 			defer sess.Close() //nolint:errcheck
-			close(revoke)
+			close(drop)
 
-			select {
-			case <-sess.Done():
-			case <-time.After(5 * time.Second):
-				t.Fatalf("Done not closed after revocation; %d /session attempts", sessionN.Load())
+			want := fmt.Sprintf("srv-%d", rejected+1)
+			waitFor(t, 5*time.Second, func() bool { return sess.ServerID() == want })
+			if isClosed(sess.Done()) {
+				t.Fatal("Done closed after unauthorized reconnects, want the Dialer to keep going")
 			}
-			if err := sess.Err(); !IsAuthError(err) {
-				t.Fatalf("IsAuthError(Err() %v) = false", err)
-			}
-			if n := sessionN.Load(); n != 2 {
-				t.Fatalf("/session attempts = %d, want 2 (no retry after the rejection)", n)
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			if _, err := sess.DialContext(ctx, "tcp", "foo.private:80"); !IsAuthError(err) {
-				t.Fatalf("IsAuthError(DialContext error %v) = false", err)
-			}
-			if _, err := sess.GetHost(ctx, "foo.private"); !IsAuthError(err) {
-				t.Fatalf("IsAuthError(GetHost error %v) = false", err)
+			if err := sess.Err(); err != nil {
+				t.Fatalf("Err() = %v, want nil", err)
 			}
 		})
 	}

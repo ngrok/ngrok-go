@@ -643,11 +643,6 @@ func (d *Dialer) openConn(ctx context.Context, p Protocol) (*sessionConn, error)
 		// SessionAck. Because this read is synchronous, that error surfaces
 		// straight out of the initial Connect rather than later via Done/Err.
 		if rerr := errorFromTrailer(resp.Trailer); rerr != nil {
-			// An unauthorized code is as final as a 401 or 403 above: stop
-			// reconnecting rather than retry a rejected authtoken forever.
-			if rerr.Code() == errCodeUnauthorized {
-				return nil, &authFatalError{err: rerr}
-			}
 			return nil, rerr
 		}
 		return nil, fmt.Errorf("read SessionAck: %w", err)
@@ -809,8 +804,10 @@ func resolveUDPAddr(ctx context.Context, network, addr string) (*net.UDPAddr, er
 	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0].Unmap(), uint16(port))), nil
 }
 
-// authFatalError marks /session rejections that should not be retried: a
-// 401 or 403 status, or an unauthorized code in the trailers (status 0).
+// authFatalError marks /session rejections that should not be retried: a 401
+// or 403 status. An unauthorized code in the trailers is not one of them,
+// since the server also sends it when it briefly cannot verify credentials,
+// so reconnects keep retrying through it.
 type authFatalError struct {
 	status int
 	err    error
@@ -874,8 +871,8 @@ type connectAttempt struct {
 // Connect forces the Dialer to establish its connection to the server,
 // returning any fatal authentication or session errors. A server error
 // reported in the response trailers carries an [Error] and a non-200 response
-// a *[StatusError]; recover either with errors.As, since an auth rejection
-// may arrive wrapped. When the Dialer races HTTP/3 against HTTP/2 and both fail,
+// a *[StatusError]; recover either with errors.As, since a 401 or 403 may
+// arrive wrapped. When the Dialer races HTTP/3 against HTTP/2 and both fail,
 // the error wraps both failures, so errors.Is and errors.As search the HTTP/3
 // failure first and then the HTTP/2 one. It is safe to call
 // concurrently and repeatedly: concurrent calls coalesce onto a single
@@ -1740,8 +1737,10 @@ func (e *StatusError) Error() string {
 // rejected the Dialer's credentials. It matches two forms:
 //
 //   - an [Error] whose code is ERR_NGROK_709 (unauthorized), on any request.
-//     This is the form the private-dial server uses, and only for a
-//     credential rejection.
+//     This is the form the private-dial server uses. It sends it for a
+//     rejected credential and also when it cannot verify credentials for a
+//     moment, for example while its auth backend is unavailable, so a caller
+//     that gives up on an auth error may want to retry for a while first.
 //   - a *[StatusError] with status 401 or 403 on the /session handshake. A
 //     401 or 403 on /dial or /get-host is not matched, since it may come from
 //     a proxy or routing layer rather than the credentials; neither is any
@@ -1749,9 +1748,9 @@ func (e *StatusError) Error() string {
 //     /session with 401 or 403 is matched.
 //
 // IsAuthError does not mean the Dialer has stopped; check Done and Err for
-// that. Either form on /session stops the Dialer from reconnecting, so a token
-// revoked mid-session is reported by Err and by later Connect, DialContext and
-// GetHost calls. An unauthorized code on /dial or /get-host fails that call
+// that. A 401 or 403 on /session stops the Dialer from reconnecting, and Err
+// then reports it. An unauthorized code never stops the Dialer: reconnects
+// keep retrying with backoff, and on /dial or /get-host it fails that call
 // only.
 //
 // It searches every branch of err, as errors.Is does. When the Dialer races
