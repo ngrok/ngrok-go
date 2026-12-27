@@ -195,6 +195,33 @@ func TestReconnectOnAbruptError(t *testing.T) {
 	waitFor(t, time.Second, func() bool { return isClosed(first.stopCh) })
 }
 
+// TestBackoffJittersAtCap proves delays at the backoff cap vary within
+// [3/4 max, max], so Dialers that failed together don't retry in lockstep.
+func TestBackoffJittersAtCap(t *testing.T) {
+	b := newReconnectBackoff(reconnectBackoffMinDelay, reconnectBackoffMaxDelay, realClock{})
+	if d := b.nextDelay(); d != reconnectBackoffMinDelay {
+		t.Fatalf("first delay = %v, want %v", d, reconnectBackoffMinDelay)
+	}
+	for i := 0; i < 100 && b.next < reconnectBackoffMaxDelay; i++ {
+		_ = b.nextDelay()
+	}
+	if b.next != reconnectBackoffMaxDelay {
+		t.Fatalf("backoff never reached the cap, next = %v", b.next)
+	}
+	lo := reconnectBackoffMaxDelay * 3 / 4
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		d := b.nextDelay()
+		if d < lo || d > reconnectBackoffMaxDelay {
+			t.Fatalf("delay at cap = %v, want within [%v, %v]", d, lo, reconnectBackoffMaxDelay)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 50 {
+		t.Fatalf("only %d distinct delays at the cap, want them jittered", len(seen))
+	}
+}
+
 func TestAuthFatalStopsReconnect(t *testing.T) {
 	first := newFakeConn("conn-1")
 	var calls atomic.Int32

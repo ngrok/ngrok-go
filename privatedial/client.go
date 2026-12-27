@@ -1323,16 +1323,7 @@ func newReconnectBackoff(minDelay, maxDelay time.Duration, clock sessionClock) *
 }
 
 func (b *reconnectBackoff) Wait(ctx context.Context) error {
-	delay := b.next
-	if b.next < b.max {
-		jitter := 0.25 * ((2 * mathrand.Float64()) - 1)
-		next := time.Duration(float64(b.next) * (1.5 + jitter))
-		if next > b.max {
-			next = b.max
-		}
-		b.next = next
-	}
-
+	delay := b.nextDelay()
 	timer := b.clock.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -1341,6 +1332,24 @@ func (b *reconnectBackoff) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// nextDelay returns how long to wait before the next attempt and grows the
+// delay for the one after. Below the cap the growth itself is jittered. At
+// the cap the delay is drawn from 3/4 of max up to max, so Dialers that started
+// failing together don't retry in lockstep after a long outage.
+func (b *reconnectBackoff) nextDelay() time.Duration {
+	if b.next >= b.max {
+		return time.Duration(float64(b.max) * (0.75 + 0.25*mathrand.Float64()))
+	}
+	delay := b.next
+	jitter := 0.25 * ((2 * mathrand.Float64()) - 1)
+	next := time.Duration(float64(b.next) * (1.5 + jitter))
+	if next > b.max {
+		next = b.max
+	}
+	b.next = next
+	return delay
 }
 
 func (d *Dialer) sessionClock() sessionClock {
