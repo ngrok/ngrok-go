@@ -6,8 +6,8 @@ require (
 	github.com/jpillora/backoff v1.1.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/multierr v1.11.0
-	golang.ngrok.com/muxado/v2 v2.0.2
-	golang.org/x/net v0.63.0
+	golang.ngrok.com/muxado/v2 v2.1.0
+	golang.org/x/net v0.65.0
 	google.golang.org/protobuf v1.36.12
 )
 
