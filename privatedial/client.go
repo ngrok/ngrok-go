@@ -379,6 +379,7 @@ func (d *Dialer) race(ctx context.Context) (*sessionConn, Protocol, error) {
 			conn, err := d.openConn(attemptCtx, p)
 			if err != nil {
 				d.log.Debug("race attempt failed", "protocol", p, "error", err)
+				err = hideAttemptTimeout(ctx, attemptCtx, err)
 			}
 			ch <- result{proto: p, conn: conn, err: err}
 		}()
@@ -473,13 +474,59 @@ func (d *Dialer) race(ctx context.Context) (*sessionConn, Protocol, error) {
 // a single error. When both transports failed with the same ngrok error code,
 // the server reported one underlying cause to both attempts, so the result
 // collapses to that error rather than the redundant "quic=X, h2=X" form.
+// Otherwise the result wraps both failures, so errors.Is and errors.As search
+// the QUIC failure first and then the HTTP/2 one.
 func bothTransportsFailed(quicErr, h2Err error) error {
 	var qe, he Error
 	if errors.As(quicErr, &qe) && errors.As(h2Err, &he) &&
 		qe.Code() != "" && qe.Code() == he.Code() {
 		return qe
 	}
-	return fmt.Errorf("private-dial: both transports failed: quic=%v, h2=%v", quicErr, h2Err)
+	return &transportsError{quic: quicErr, h2: h2Err}
+}
+
+// hideAttemptTimeout hides context.DeadlineExceeded in err when it came from a
+// race attempt's own dialTimeout rather than from the caller's ctx. The caller
+// did not set that deadline, so errors.Is(err, context.DeadlineExceeded) must
+// not report it once the race wraps both failures. The text is unchanged. It
+// stays hidden if the caller cancelled ctx afterwards; it is left visible only
+// when the caller's own deadline expired.
+func hideAttemptTimeout(ctx, attemptCtx context.Context, err error) error {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) && attemptCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+		return &attemptTimeoutError{msg: err.Error()}
+	}
+	return err
+}
+
+// attemptTimeoutError is a race attempt that ran out of its own dialTimeout.
+// It keeps the attempt's text and wraps nothing.
+type attemptTimeoutError struct {
+	msg string
+}
+
+func (e *attemptTimeoutError) Error() string { return e.msg }
+
+// transportsError reports that both transports in the race failed. It wraps
+// both failures so callers can match either with errors.Is and errors.As.
+type transportsError struct {
+	quic, h2 error
+}
+
+func (e *transportsError) Error() string {
+	return fmt.Sprintf("private-dial: both transports failed: quic=%v, h2=%v", e.quic, e.h2)
+}
+
+// Unwrap returns the QUIC failure, then the HTTP/2 failure. The race only
+// builds a transportsError once both attempts have failed, so neither is nil
+// in practice; a nil one is left out defensively.
+func (e *transportsError) Unwrap() []error {
+	errs := make([]error, 0, 2)
+	for _, err := range []error{e.quic, e.h2} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 func (d *Dialer) openConn(ctx context.Context, p Protocol) (*sessionConn, error) {
@@ -577,10 +624,9 @@ func (d *Dialer) openConn(ctx context.Context, p Protocol) (*sessionConn, error)
 		return nil, fmt.Errorf("private-dial /session: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		err := newStatusError(controlURL.Path, resp)
 		_ = resp.Body.Close()
 		_ = h.close()
-		err := fmt.Errorf("private-dial /session status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return nil, &authFatalError{status: resp.StatusCode, err: err}
 		}
@@ -758,7 +804,10 @@ func resolveUDPAddr(ctx context.Context, network, addr string) (*net.UDPAddr, er
 	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0].Unmap(), uint16(port))), nil
 }
 
-// authFatalError marks /session rejections that should not be retried.
+// authFatalError marks /session rejections that should not be retried: a 401
+// or 403 status. An unauthorized code in the trailers is not one of them,
+// since the server also sends it when it briefly cannot verify credentials,
+// so reconnects keep retrying through it.
 type authFatalError struct {
 	status int
 	err    error
@@ -801,6 +850,10 @@ type Dialer struct {
 	fatalErr error
 	// ready is closed every time current is replaced or fatalErr is set.
 	ready chan struct{}
+	// lastReconnectErr is the error from the latest failed reconnect attempt,
+	// cleared when a reconnect succeeds. Calls that give up waiting for a
+	// connection carry it, so callers can see why the Dialer is not connected.
+	lastReconnectErr error
 
 	dialWait time.Duration
 
@@ -820,7 +873,12 @@ type connectAttempt struct {
 }
 
 // Connect forces the Dialer to establish its connection to the server,
-// returning any fatal authentication or session errors. It is safe to call
+// returning any fatal authentication or session errors. A server error
+// reported in the response trailers carries an [Error] and a non-200 response
+// a *[StatusError]; recover either with errors.As, since a 401 or 403 may
+// arrive wrapped. When the Dialer races HTTP/3 against HTTP/2 and both fail,
+// the error wraps both failures, so errors.Is and errors.As search the HTTP/3
+// failure first and then the HTTP/2 one. It is safe to call
 // concurrently and repeatedly: concurrent calls coalesce onto a single
 // handshake, an already-connected Dialer waits only for a usable connection
 // (immediate unless a reconnect is in flight), and a Dialer whose initial
@@ -969,7 +1027,9 @@ func (d *Dialer) Err() error {
 // (mid-stream) instead surfaces on the first failing Read (in place of
 // io.EOF). In both cases the error is a *net.OpError wrapping a
 // privatedial.Error, and — for error codes with a net analogue — also wrapping
-// a standard sentinel so callers can branch with errors.Is/As:
+// a standard sentinel so callers can branch with errors.Is/As. A non-200
+// response to the dial is instead a *net.OpError wrapping a *[StatusError],
+// with no ngrok code or sentinel. The trailer codes map as follows:
 //   - an unauthorized or "session draining" rejection wraps
 //     syscall.ECONNREFUSED — analogous to a refused TCP connect.
 //   - other codes carry no sentinel; recover the ngrok code with
@@ -979,8 +1039,18 @@ func (d *Dialer) Err() error {
 // an error establishing that initial connection is returned as a
 // *net.OpError wrapping the Connect error.
 //
-// Dialing on a Dialer that has been closed, or torn down by a fatal
-// session error, fails with a *net.OpError wrapping ErrSessionClosed.
+// While a connected Dialer is reconnecting, a dial that runs out of its wait
+// for a connection fails with a *net.OpError wrapping syscall.ECONNREFUSED.
+// If a reconnect attempt has failed since the last good connection, the
+// error's text also names the failed attempt's error. It is not wrapped, so
+// [IsAuthError] and errors.As do not match it: the Dialer is still retrying.
+// GetHost and Connect likewise name it in the context error they return when
+// they give up waiting.
+//
+// Dialing on a Dialer that has been closed fails with a *net.OpError
+// wrapping ErrSessionClosed. Dialing on a Dialer torn down by a fatal session
+// error, such as a rejected authtoken, fails with a *net.OpError wrapping
+// that error, the same one Err reports.
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
 	return d.DialContextWithOptions(ctx, network, addr)
 }
@@ -1030,11 +1100,16 @@ func (d *Dialer) dial(ctx context.Context, addr dialAddr, opts dialOpts) (net.Co
 
 	dialErrFor := func(err error) error {
 		if ctx.Err() == nil && (dialBudgetExpired() || errors.Is(err, context.DeadlineExceeded)) {
+			var refused error = &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}
+			var reconnecting *reconnectingError
+			if errors.As(err, &reconnecting) {
+				refused = &reconnectingError{err: refused, last: reconnecting.last}
+			}
 			return &net.OpError{
 				Op:   "dial",
 				Net:  addr.Network(),
 				Addr: addr,
-				Err:  &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+				Err:  refused,
 			}
 		}
 		return &net.OpError{Op: "dial", Net: addr.Network(), Addr: addr, Err: err}
@@ -1072,7 +1147,7 @@ func (d *Dialer) dial(ctx context.Context, addr dialAddr, opts dialOpts) (net.Co
 // GetHost reports whether host has a private endpoint reachable by this Dialer,
 // without dialing it. It returns whether an endpoint exists, or an error. If a
 // returned error has an ngrok error code associated with it, it will be of type
-// [Error].
+// [Error]. A non-200 response is a *[StatusError].
 func (d *Dialer) GetHost(ctx context.Context, host string) (bool, error) {
 	if err := d.ensureConnected(ctx); err != nil {
 		return false, err
@@ -1147,11 +1222,49 @@ func (d *Dialer) waitForCurrent(ctx context.Context) (*sessionConn, error) {
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, d.withLastReconnectErr(ctx.Err())
 		case <-d.ctx.Done():
 			return nil, ErrSessionClosed
 		}
 	}
+}
+
+// reconnectingError is returned by a call that gave up waiting for a
+// connection while the Dialer was reconnecting. Its text names the error from
+// the latest failed reconnect attempt, but it unwraps only to the reason the
+// call gave up, so a failed reconnect never makes this call match
+// IsAuthError or an errors.As for the attempt's error.
+type reconnectingError struct {
+	err  error
+	last error
+}
+
+func (e *reconnectingError) Error() string {
+	// Flatten the attempt's error to one line: a server error's text ends
+	// with a blank line and a docs link, which would split a log entry.
+	last := strings.Join(strings.Fields(e.last.Error()), " ")
+	return fmt.Sprintf("%s (reconnecting after: %s)", e.err, last)
+}
+
+func (e *reconnectingError) Unwrap() error { return e.err }
+
+// withLastReconnectErr attaches the latest failed reconnect attempt's error
+// to err, or returns err as it is when no reconnect has failed since the
+// last good connection.
+func (d *Dialer) withLastReconnectErr(err error) error {
+	d.mu.Lock()
+	last := d.lastReconnectErr
+	d.mu.Unlock()
+	if last == nil {
+		return err
+	}
+	return &reconnectingError{err: err, last: last}
+}
+
+func (d *Dialer) setLastReconnectErr(err error) {
+	d.mu.Lock()
+	d.lastReconnectErr = err
+	d.mu.Unlock()
 }
 
 type staleConnError struct {
@@ -1229,15 +1342,22 @@ func (d *Dialer) reconnect() (*sessionConn, error) {
 				_ = h.close()
 				return nil, cerr
 			}
+			d.setLastReconnectErr(nil)
 			h.log.Debug("reconnected")
 			return h, nil
 		}
 		var fatal *authFatalError
 		if errors.As(err, &fatal) {
+			// Close may have run while this attempt was in flight; report
+			// that rather than record a fatal error on a closed Dialer.
+			if cerr := d.ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
 			d.log.Debug("reconnect failed with fatal auth error, giving up", "error", err)
 			d.setFatal(err)
 			return nil, err
 		}
+		d.setLastReconnectErr(err)
 		d.log.Debug("reconnect attempt failed, backing off", "error", err, "backoff", boff.next)
 		if err := boff.Wait(d.ctx); err != nil {
 			return nil, err
@@ -1260,16 +1380,7 @@ func newReconnectBackoff(minDelay, maxDelay time.Duration, clock sessionClock) *
 }
 
 func (b *reconnectBackoff) Wait(ctx context.Context) error {
-	delay := b.next
-	if b.next < b.max {
-		jitter := 0.25 * ((2 * mathrand.Float64()) - 1)
-		next := time.Duration(float64(b.next) * (1.5 + jitter))
-		if next > b.max {
-			next = b.max
-		}
-		b.next = next
-	}
-
+	delay := b.nextDelay()
 	timer := b.clock.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -1278,6 +1389,24 @@ func (b *reconnectBackoff) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// nextDelay returns how long to wait before the next attempt and grows the
+// delay for the one after. Below the cap the growth itself is jittered. At
+// the cap the delay is drawn from 3/4 of max up to max, so Dialers that started
+// failing together don't retry in lockstep after a long outage.
+func (b *reconnectBackoff) nextDelay() time.Duration {
+	if b.next >= b.max {
+		return time.Duration(float64(b.max) * (0.75 + 0.25*mathrand.Float64()))
+	}
+	delay := b.next
+	jitter := 0.25 * ((2 * mathrand.Float64()) - 1)
+	next := time.Duration(float64(b.next) * (1.5 + jitter))
+	if next > b.max {
+		next = b.max
+	}
+	b.next = next
+	return delay
 }
 
 func (d *Dialer) sessionClock() sessionClock {
@@ -1347,7 +1476,9 @@ func (d *Dialer) removeCurrent(cur *sessionConn) {
 
 func (d *Dialer) setFatal(err error) {
 	d.mu.Lock()
-	if d.fatalErr == nil {
+	// Close cancels d.ctx before it takes d.mu, so a fatal error that arrives
+	// after Close is dropped and Err keeps reporting ErrSessionClosed.
+	if d.fatalErr == nil && d.ctx.Err() == nil {
 		d.fatalErr = err
 		d.doneOnce.Do(func() { close(d.done) })
 	}
@@ -1498,7 +1629,7 @@ func (h *sessionConn) dial(ctx context.Context, addr dialAddr, opts dialOpts) (n
 		return nil, se
 	}
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		serr := newStatusError(h.dialURL.Path, resp)
 		_ = resp.Body.Close()
 		_ = reqWriter.Close()
 		reqCancel()
@@ -1506,7 +1637,7 @@ func (h *sessionConn) dial(ctx context.Context, addr dialAddr, opts dialOpts) (n
 			Op:   "dial",
 			Net:  addr.Network(),
 			Addr: addr,
-			Err:  fmt.Errorf("private-dial /dial status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet))),
+			Err:  serr,
 		}
 	}
 
@@ -1583,8 +1714,7 @@ func (h *sessionConn) unaryRoundTrip(ctx context.Context, u *url.URL, req, resp 
 	defer func() { _ = httpResp.Body.Close() }()
 
 	if httpResp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
-		return fmt.Errorf("private-dial %s status %d: %s", u.Path, httpResp.StatusCode, strings.TrimSpace(string(snippet)))
+		return newStatusError(u.Path, httpResp)
 	}
 
 	respBody := newReadCloseByteReader(httpResp.Body)
@@ -1626,10 +1756,96 @@ type Error interface {
 }
 
 // ErrSessionClosed is reported by Connect and DialContext when the Dialer has
-// been torn down, either by Close or by a fatal session error. From
-// DialContext it arrives wrapped in a *net.OpError; match it with
-// errors.Is(err, ErrSessionClosed).
+// been closed. From DialContext it arrives wrapped in a *net.OpError; match it
+// with errors.Is(err, ErrSessionClosed). A Dialer torn down by a fatal session
+// error instead reports that error, as Err does, until it is closed.
 var ErrSessionClosed = errors.New("private-dial: session closed")
+
+// maxStatusErrorBody caps how much of a non-200 response body a StatusError
+// keeps.
+const maxStatusErrorBody = 512
+
+// StatusError reports that a private-dial server, or a proxy in front of it,
+// answered a request with a status other than 200 OK. It is returned for the
+// /session handshake, for /dial and for /get-host. Recover it from any error
+// returned by this package with errors.As:
+//
+//	var serr *privatedial.StatusError
+//	if errors.As(err, &serr) && serr.StatusCode == http.StatusServiceUnavailable {
+//		// try again later
+//	}
+//
+// The private-dial server itself reports most failures, including a rejected
+// authtoken, as a 200 followed by an [Error] carrying an ngrok error code, not
+// as a StatusError. To detect an auth failure in either form, use
+// [IsAuthError].
+// A 401 or 403 on /session stops the Dialer from reconnecting.
+//
+// When the Dialer races HTTP/3 against HTTP/2 and both fail, the returned
+// error wraps both failures. errors.As then finds the first StatusError,
+// searching the HTTP/3 failure before the HTTP/2 one, so a caller that must
+// see every status should unwrap each failure itself.
+type StatusError struct {
+	// Path is the request path, such as "/session", "/dial" or "/get-host".
+	Path string
+	// StatusCode is the HTTP status code of the response.
+	StatusCode int
+	// Body is the start of the response body, at most 512 bytes, with
+	// leading and trailing white space removed.
+	Body string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("private-dial %s status %d: %s", e.Path, e.StatusCode, e.Body)
+}
+
+// IsAuthError reports whether err, or any error it wraps, says the server
+// rejected the Dialer's credentials. It matches two forms:
+//
+//   - an [Error] whose code is ERR_NGROK_709 (unauthorized), on any request.
+//     This is the form the private-dial server uses. It sends it for a
+//     rejected credential and also when it cannot verify credentials for a
+//     moment, for example while its auth backend is unavailable, so a caller
+//     that gives up on an auth error may want to retry for a while first.
+//   - a *[StatusError] with status 401 or 403 on the /session handshake. A
+//     401 or 403 on /dial or /get-host is not matched, since it may come from
+//     a proxy or routing layer rather than the credentials; neither is any
+//     other status. Anything that ends TLS in front of the server and answers
+//     /session with 401 or 403 is matched.
+//
+// IsAuthError does not mean the Dialer has stopped; check Done and Err for
+// that. A 401 or 403 on /session stops the Dialer from reconnecting, and Err
+// then reports it. An unauthorized code never stops the Dialer: reconnects
+// keep retrying with backoff, and on /dial or /get-host it fails that call
+// only.
+//
+// It searches every branch of err, as errors.Is does. When the Dialer races
+// HTTP/3 against HTTP/2 and both fail, it reports an auth rejection from
+// either transport, even if errors.As would stop at the other one first.
+func IsAuthError(err error) bool {
+	return errors.Is(err, errUnauthorized)
+}
+
+// errUnauthorized is the match target for IsAuthError. The errors that mean an
+// auth rejection report it from their Is methods; it is never returned.
+var errUnauthorized = errors.New("private-dial: unauthorized")
+
+// Is reports a /session 401 or 403 as errUnauthorized, for IsAuthError.
+func (e *StatusError) Is(target error) bool {
+	return target == errUnauthorized && e != nil && e.Path == "/session" &&
+		(e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden)
+}
+
+// newStatusError builds a StatusError from a non-200 response, reading at
+// most maxStatusErrorBody bytes of its body. The caller closes the body.
+func newStatusError(path string, resp *http.Response) *StatusError {
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxStatusErrorBody))
+	return &StatusError{
+		Path:       path,
+		StatusCode: resp.StatusCode,
+		Body:       strings.TrimSpace(string(snippet)),
+	}
+}
 
 const ngrokErrorsURL = "https://ngrok.com/docs/errors"
 
@@ -1650,6 +1866,11 @@ type serverError struct {
 }
 
 func (e *serverError) Code() string { return e.code }
+
+// Is reports an unauthorized code as errUnauthorized, for IsAuthError.
+func (e *serverError) Is(target error) bool {
+	return target == errUnauthorized && e != nil && e.code == errCodeUnauthorized
+}
 
 func (e *serverError) Error() string {
 	msg := e.message
