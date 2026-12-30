@@ -850,6 +850,10 @@ type Dialer struct {
 	fatalErr error
 	// ready is closed every time current is replaced or fatalErr is set.
 	ready chan struct{}
+	// lastReconnectErr is the error from the latest failed reconnect attempt,
+	// cleared when a reconnect succeeds. Calls that give up waiting for a
+	// connection carry it, so callers can see why the Dialer is not connected.
+	lastReconnectErr error
 
 	dialWait time.Duration
 
@@ -1035,6 +1039,14 @@ func (d *Dialer) Err() error {
 // an error establishing that initial connection is returned as a
 // *net.OpError wrapping the Connect error.
 //
+// While a connected Dialer is reconnecting, a dial that runs out of its wait
+// for a connection fails with a *net.OpError wrapping syscall.ECONNREFUSED.
+// If a reconnect attempt has failed since the last good connection, the
+// error's text also names the failed attempt's error. It is not wrapped, so
+// [IsAuthError] and errors.As do not match it: the Dialer is still retrying.
+// GetHost and Connect likewise name it in the context error they return when
+// they give up waiting.
+//
 // Dialing on a Dialer that has been closed fails with a *net.OpError
 // wrapping ErrSessionClosed. Dialing on a Dialer torn down by a fatal session
 // error, such as a rejected authtoken, fails with a *net.OpError wrapping
@@ -1088,11 +1100,16 @@ func (d *Dialer) dial(ctx context.Context, addr dialAddr, opts dialOpts) (net.Co
 
 	dialErrFor := func(err error) error {
 		if ctx.Err() == nil && (dialBudgetExpired() || errors.Is(err, context.DeadlineExceeded)) {
+			var refused error = &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}
+			var reconnecting *reconnectingError
+			if errors.As(err, &reconnecting) {
+				refused = &reconnectingError{err: refused, last: reconnecting.last}
+			}
 			return &net.OpError{
 				Op:   "dial",
 				Net:  addr.Network(),
 				Addr: addr,
-				Err:  &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+				Err:  refused,
 			}
 		}
 		return &net.OpError{Op: "dial", Net: addr.Network(), Addr: addr, Err: err}
@@ -1205,11 +1222,49 @@ func (d *Dialer) waitForCurrent(ctx context.Context) (*sessionConn, error) {
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, d.withLastReconnectErr(ctx.Err())
 		case <-d.ctx.Done():
 			return nil, ErrSessionClosed
 		}
 	}
+}
+
+// reconnectingError is returned by a call that gave up waiting for a
+// connection while the Dialer was reconnecting. Its text names the error from
+// the latest failed reconnect attempt, but it unwraps only to the reason the
+// call gave up, so a failed reconnect never makes this call match
+// IsAuthError or an errors.As for the attempt's error.
+type reconnectingError struct {
+	err  error
+	last error
+}
+
+func (e *reconnectingError) Error() string {
+	// Flatten the attempt's error to one line: a server error's text ends
+	// with a blank line and a docs link, which would split a log entry.
+	last := strings.Join(strings.Fields(e.last.Error()), " ")
+	return fmt.Sprintf("%s (reconnecting after: %s)", e.err, last)
+}
+
+func (e *reconnectingError) Unwrap() error { return e.err }
+
+// withLastReconnectErr attaches the latest failed reconnect attempt's error
+// to err, or returns err as it is when no reconnect has failed since the
+// last good connection.
+func (d *Dialer) withLastReconnectErr(err error) error {
+	d.mu.Lock()
+	last := d.lastReconnectErr
+	d.mu.Unlock()
+	if last == nil {
+		return err
+	}
+	return &reconnectingError{err: err, last: last}
+}
+
+func (d *Dialer) setLastReconnectErr(err error) {
+	d.mu.Lock()
+	d.lastReconnectErr = err
+	d.mu.Unlock()
 }
 
 type staleConnError struct {
@@ -1287,6 +1342,7 @@ func (d *Dialer) reconnect() (*sessionConn, error) {
 				_ = h.close()
 				return nil, cerr
 			}
+			d.setLastReconnectErr(nil)
 			h.log.Debug("reconnected")
 			return h, nil
 		}
@@ -1301,6 +1357,7 @@ func (d *Dialer) reconnect() (*sessionConn, error) {
 			d.setFatal(err)
 			return nil, err
 		}
+		d.setLastReconnectErr(err)
 		d.log.Debug("reconnect attempt failed, backing off", "error", err, "backoff", boff.next)
 		if err := boff.Wait(d.ctx); err != nil {
 			return nil, err

@@ -222,6 +222,65 @@ func TestBackoffJittersAtCap(t *testing.T) {
 	}
 }
 
+// TestDialDuringReconnectCarriesLastError proves calls that give up waiting
+// while the Dialer reconnects name the latest failed attempt's error, keep
+// their existing sentinels, and stop naming it once a reconnect succeeds.
+func TestDialDuringReconnectCarriesLastError(t *testing.T) {
+	first := newFakeConn("conn-1")
+	second := newFakeConn("conn-2")
+	unauthorized := &serverError{code: errCodeUnauthorized, message: "unauthorized"}
+	var calls atomic.Int32
+	openFn := func(context.Context) (*sessionConn, error) {
+		switch calls.Add(1) {
+		case 1:
+			return first, nil
+		case 2:
+			return nil, unauthorized
+		default:
+			return second, nil
+		}
+	}
+	s, clk := newTestSessionWithClock(t, openFn)
+	s.dialWait = 50 * time.Millisecond
+
+	first.serverErrCh <- errors.New("boom")
+	// The failed attempt leaves the supervisor in backoff on the manual clock.
+	waitFor(t, time.Second, clk.HasWaiters)
+
+	_, err := s.DialContext(context.Background(), "tcp", "x.private:80")
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("DialContext error = %v, want ECONNREFUSED", err)
+	}
+	if IsAuthError(err) {
+		t.Fatalf("IsAuthError(%v) = true, want the retrying Dialer's dial not to match", err)
+	}
+	if !strings.Contains(err.Error(), strings.ToLower(errCodeUnauthorized)) {
+		t.Fatalf("Error() = %q, want it to name the 709", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("Error() = %q, want a single line", err)
+	}
+	if !strings.Contains(err.Error(), "connection refused (reconnecting after: ") {
+		t.Fatalf("Error() = %q, want it to name the failed reconnect", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = s.Connect(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || IsAuthError(err) || !strings.Contains(err.Error(), strings.ToLower(errCodeUnauthorized)) {
+		t.Fatalf("Connect error = %v, want DeadlineExceeded naming the 709", err)
+	}
+
+	clk.Step(time.Hour)
+	waitFor(t, time.Second, func() bool {
+		cur, _, _ := s.snapshot()
+		return cur == second
+	})
+	if err := s.withLastReconnectErr(nil); err != nil {
+		t.Fatalf("last reconnect error = %v after a good reconnect, want nil", err)
+	}
+}
+
 func TestAuthFatalStopsReconnect(t *testing.T) {
 	first := newFakeConn("conn-1")
 	var calls atomic.Int32
