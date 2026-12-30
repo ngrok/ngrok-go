@@ -1,3 +1,100 @@
+## 2.7.0
+
+This release requires Go 1.26 or later. Releases 2.1.2 through 2.6.0 required
+Go 1.25.7.
+
+Changes:
+
+- `Forward` and `SetUpstream` return an error when `WithUpstreamProtocol`
+  names a protocol other than `""`, `http1` or `http2` (case-insensitive).
+  Earlier releases treated any other value as `http1`.
+- With `WithUpstreamProtocol("http2")`, the ngrok service sends HTTP/2 to the
+  agent for `http://` and `https://` upstreams again, as in 2.1.1, and rejects
+  WebSocket upgrades (ERR_NGROK_3004). Leave the protocol unset for upstreams
+  that serve WebSockets.
+
+Fixes:
+
+- Upgrade muxado-go from v2.0.1 to v2.1.0:
+  - Stop the heartbeat monitor from hanging, and leaking its goroutine, when
+    a heartbeat response arrives just after a heartbeat timeout
+  - Close a stream that opens while the session is closing, instead of
+    leaking it
+  - Fix a GOAWAY frame length bug that could make the next frame be read
+    wrongly
+- Keep answering server heartbeats while the agent restores its tunnels after
+  a reconnect. An agent with many endpoints could miss the heartbeat deadline,
+  get disconnected and start over in a loop.
+- Forward h2c to `http://` upstreams set with `WithUpstreamProtocol("http2")`
+  again, which gRPC servers need. Since 2.1.2 the forwarder sent HTTP/1.1 and
+  the client got a 502.
+- Keep the agent connected when one leg of a multi-leg session
+  (`WithMultiLeg`) goes down, and bind tunnels once one leg is up instead of
+  waiting for all of them. Fix a race on server addresses when legs connect at
+  the same time.
+- Report the final status code in `EventHTTPRequestComplete` when the upstream
+  first sends an informational response such as `103 Early Hints`
+- `Agent.Endpoints` lists each forwarder once, and no longer after `Close`.
+  Earlier releases also listed the forwarder's internal listener, so code that
+  counts endpoints after `Forward` sees one entry instead of two.
+- With `WithProxyURL`, connect through the proxy only once on later `Connect`
+  and `Diagnose` calls. Earlier releases asked the proxy to connect to itself
+  first, which fails on proxies that don't allow it.
+- Report the SDK's own version to the ngrok service. Releases 2.1.2 through
+  2.6.0 reported 2.1.1.
+- Fix a data race on the session's logger and client ID during reconnects
+
+## 2.6.0
+
+Enhancements:
+
+- Adds `WithAgentID` and `WithAgentIDFunc`, which send an agent ID to the
+  ngrok service on each connect and reconnect
+
+Fixes:
+
+- Fix a race on the leg number when legs of a multi-leg session reconnect at
+  the same time
+
+## 2.5.0
+
+Enhancements:
+
+- Adds `UpstreamSetter`, reached by type assertion on an `EndpointForwarder`,
+  which replaces the upstream URL, dialer and TLS client config of a running
+  forwarder together. Adds `Upstream.Addr` and `Upstream.Dialer`.
+
+Fixes:
+
+- Update `EndpointForwarder.UpdatedAt` when the forwarder is updated
+- Fix a data race between updating an endpoint and reading its fields
+- Check the upstream address in `Forward` before opening the endpoint, instead
+  of leaving the endpoint open when the address is invalid
+
+## 2.4.0
+
+Enhancements:
+
+- Adds `EventUpstreamDialComplete` and `EventUpstreamTLSHandshakeComplete`,
+  reporting the duration and error of each upstream dial and TLS handshake
+
+## 2.3.0
+
+Enhancements:
+
+- Adds `AgentSessionMetrics`, reached by type assertion on an `AgentSession`,
+  which sends agent metrics batches over the existing session, with
+  `MetricsSettings` and `ErrMetricsUnsupported`
+- `Connect` logs a warning when the binary was built with a Go version that
+  still trusts the compromised eMudhra intermediate CAs (older than 1.26.10,
+  or 1.27.0 through 1.27.2)
+
+Fixes:
+
+- Keep the `Forwarded` and `X-Forwarded-*` headers on requests to HTTP
+  upstreams. Since 2.1.2 they were removed, which broke https detection,
+  secure cookies and client IP reporting in upstream apps.
+
 ## 2.2.1
 
 Fixes:
