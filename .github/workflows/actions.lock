@@ -9,12 +9,12 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
         - 'cachix/install-nix-action@v32'
-        - 'codecov/codecov-action@v7.1.1'
-        - 'hatsunemiku3939/direnv-action@v1.4.11'
+        - 'codecov/codecov-action@v7.2.0'
+        - 'hatsunemiku3939/direnv-action@v1.4.14'
     '.github/workflows/lint.yml':
         - 'actions/checkout@v7.0.1'
         - 'cachix/install-nix-action@v32'
-        - 'hatsunemiku3939/direnv-action@v1.4.11'
+        - 'hatsunemiku3939/direnv-action@v1.4.14'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
@@ -36,15 +36,15 @@ dependencies:
         commit: 'sha1-382a9ed9481c7c1f94f68b72ef105b3417c73877'
         owner_id: 36824654
         repo_id: 212301524
-    'codecov/codecov-action@v7.1.1':
-        ref: 'v7.1.1'
-        commit: 'sha1-303a32d7a59b442fa8d48b6a1cc6825c09c847a5'
+    'codecov/codecov-action@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-84b928902c8a96b3233d9019a0c1384c2a593d32'
         owner_id: 8226205
         repo_id: 200299178
         uses:
             - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
-    'hatsunemiku3939/direnv-action@v1.4.11':
-        ref: 'v1.4.11'
-        commit: 'sha1-be141d0ba5b8fecd849a166ff5a9e0b482582175'
+    'hatsunemiku3939/direnv-action@v1.4.14':
+        ref: 'v1.4.14'
+        commit: 'sha1-1c38f97a6872383778e69bb148961ff04d806cba'
         owner_id: 580053
         repo_id: 281068564

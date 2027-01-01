@@ -17,7 +17,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: cachix/install-nix-action@v32
-    - uses: HatsuneMiku3939/direnv-action@v1.4.11
+    - uses: HatsuneMiku3939/direnv-action@v1.4.14
     - name: direnv allow
       run: direnv allow .
     - name: Check go.mod and go.sum are tidy
@@ -31,7 +31,7 @@ jobs:
     # run here and upload without a token.
     - name: Upload coverage to Codecov
       if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         use_oidc: true
         files: ./cover.out
@@ -40,7 +40,7 @@ jobs:
         name: offline
     - name: Upload test results to Codecov
       if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         use_oidc: true
         report_type: test_results
@@ -109,7 +109,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: cachix/install-nix-action@v32
-    - uses: HatsuneMiku3939/direnv-action@v1.4.11
+    - uses: HatsuneMiku3939/direnv-action@v1.4.14
     - name: direnv allow
       run: direnv allow .
     - name: Test
@@ -120,7 +120,7 @@ jobs:
     # suite and the offline flag is a subset of it.
     - name: Upload coverage to Codecov
       if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         use_oidc: true
         files: ./cover.out
@@ -129,7 +129,7 @@ jobs:
         name: online
     - name: Upload test results to Codecov
       if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-go' }}
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         use_oidc: true
         report_type: test_results
