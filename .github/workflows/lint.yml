@@ -19,7 +19,7 @@ jobs:
         with:
           fetch-depth: 2
       - uses: cachix/install-nix-action@v32
-      - uses: HatsuneMiku3939/direnv-action@v1.4.11
+      - uses: HatsuneMiku3939/direnv-action@v1.4.14
       - name: direnv allow
         run: direnv allow .
       - name: Check goimports formatting
